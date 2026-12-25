@@ -4,12 +4,7 @@ package discovery
 
 import (
 	"context"
-	"errors"
 )
-
-// ErrCaptureUnsupported is returned when passive capture is attempted on a
-// non-Linux host. Parsing, classification, and unit tests still work anywhere.
-var ErrCaptureUnsupported = errors.New("passive AF_PACKET capture requires Linux")
 
 // Sniffer has the same surface as the Linux implementation.
 type Sniffer struct {

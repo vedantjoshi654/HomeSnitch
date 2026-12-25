@@ -34,21 +34,21 @@ func NewSniffer(iface string, handler Handler, logf func(string, ...any)) *Sniff
 // not get copied to userspace.
 func captureFilter() []bpf.RawInstruction {
 	prog, err := bpf.Assemble([]bpf.Instruction{
-		bpf.LoadAbsolute{Off: 12, Size: 2},                           // EtherType
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 0x0806, SkipTrue: 12}, // ARP -> accept (index 14)
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 0x0800, SkipTrue: 1},  // IPv4 -> next, else reject
-		bpf.RetConstant{Val: 0},                                      // 3 reject
-		bpf.LoadAbsolute{Off: 23, Size: 1},                           // IP protocol
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 17, SkipTrue: 1},      // UDP -> next, else reject
-		bpf.RetConstant{Val: 0},                                      // 6 reject
-		bpf.LoadMemShift{Off: 14},                                    // X = IPv4 IHL bytes
-		bpf.LoadIndirect{Off: 16, Size: 2},                           // UDP destination port (14 + X + 2)
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 67, SkipTrue: 4},      // 9 -> 14
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 68, SkipTrue: 3},      // 10 -> 14
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 5353, SkipTrue: 2},    // 11 -> 14
-		bpf.JumpIf{Cond: bpf.JumpIfEqual, Val: 1900, SkipTrue: 1},    // 12 -> 14
-		bpf.RetConstant{Val: 0},                                      // 13 reject
-		bpf.RetConstant{Val: 262144},                                 // 14 accept
+		bpf.LoadAbsolute{Off: 12, Size: 2},                         // EtherType
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x0806, SkipTrue: 12}, // ARP -> accept (index 14)
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x0800, SkipTrue: 1},  // IPv4 -> next, else reject
+		bpf.RetConstant{Val: 0},                                    // 3 reject
+		bpf.LoadAbsolute{Off: 23, Size: 1},                         // IP protocol
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 17, SkipTrue: 1},      // UDP -> next, else reject
+		bpf.RetConstant{Val: 0},                                    // 6 reject
+		bpf.LoadMemShift{Off: 14},                                  // X = IPv4 IHL bytes
+		bpf.LoadIndirect{Off: 16, Size: 2},                         // UDP destination port (14 + X + 2)
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 67, SkipTrue: 4},      // 9 -> 14
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 68, SkipTrue: 3},      // 10 -> 14
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 5353, SkipTrue: 2},    // 11 -> 14
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 1900, SkipTrue: 1},    // 12 -> 14
+		bpf.RetConstant{Val: 0},                                    // 13 reject
+		bpf.RetConstant{Val: 262144},                               // 14 accept
 	})
 	if err != nil {
 		// The program is constant and valid; this only guards future edits.

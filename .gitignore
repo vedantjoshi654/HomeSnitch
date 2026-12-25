@@ -11,10 +11,11 @@
 *.db-wal
 *.log
 
-# generated eBPF objects / bindings
+# generated eBPF objects / bindings are committed for reproducible cross-builds
+# (regenerate with: go generate ./internal/ebpf/...)
 *.o
-internal/ebpf/firewall_bpfel.go
-internal/ebpf/firewall_bpfeb.go
+!internal/ebpf/firewall_bpfel.o
+!internal/ebpf/firewall_bpfeb.o
 !internal/ebpf/.keep
 
 # generated frontend output copied for embedding

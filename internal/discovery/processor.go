@@ -2,11 +2,16 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/homesnitch/homesnitch/internal/model"
 )
+
+// ErrCaptureUnsupported is returned when passive AF_PACKET capture is
+// attempted on a non-Linux host. Parsing/classification still work anywhere.
+var ErrCaptureUnsupported = errors.New("passive AF_PACKET capture requires Linux")
 
 // Handler receives each upserted discovery observation.
 type Handler func(ctx context.Context, obs model.DiscoveryObservation) error

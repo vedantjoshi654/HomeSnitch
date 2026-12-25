@@ -3,6 +3,7 @@ module github.com/homesnitch/homesnitch
 go 1.27.5
 
 require (
+	github.com/cilium/ebpf v0.22.0
 	github.com/google/gopacket v1.1.19
 	github.com/google/uuid v1.6.0
 	github.com/mdlayher/packet v1.2.0
