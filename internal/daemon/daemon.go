@@ -15,8 +15,11 @@ import (
 
 	"github.com/homesnitch/homesnitch/internal/config"
 	"github.com/homesnitch/homesnitch/internal/discovery"
+	"github.com/homesnitch/homesnitch/internal/dns"
 	"github.com/homesnitch/homesnitch/internal/ebpf"
+	"github.com/homesnitch/homesnitch/internal/enrich"
 	"github.com/homesnitch/homesnitch/internal/model"
+	"github.com/homesnitch/homesnitch/internal/policy"
 	"github.com/homesnitch/homesnitch/internal/storage"
 )
 
@@ -34,13 +37,20 @@ type Daemon struct {
 	log     *log.Logger
 	start   time.Time
 
-	store *storage.Store
-	dp    ebpf.Datapath
+	store    *storage.Store
+	dp       ebpf.Datapath
+	enricher *enrich.Enricher
+	policy   *policy.Engine
+	dnsSrv   *dns.Server
 
 	iface  string
 	hostIP net.IP
 	lan    *net.IPNet
 	dpErr  error
+
+	dnsMu   sync.RWMutex
+	dnsAddr string
+	dnsErr  error
 
 	appliedPolicies map[string]uint32
 
@@ -77,7 +87,86 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 	}
 	d.resolveNetwork()
 	d.dp = d.setupDatapath()
+	d.enricher = enrich.Open(cfg.DataDir)
+	d.policy = policy.NewEngine(store, time.Now)
+	d.setupDNS()
 	return d, nil
+}
+
+// setupDNS constructs the DNS sinkhole server. Binding happens in Run so New
+// stays cheap and testable.
+func (d *Daemon) setupDNS() {
+	upstreams, err := config.Upstreams(d.cfg.UpstreamDNS)
+	if err != nil {
+		d.dnsErr = err
+		d.log.Printf("dns: invalid upstream configuration: %v", err)
+		return
+	}
+	srv, err := dns.NewServer(dns.Config{
+		ListenAddr:      d.cfg.DNSAddr,
+		DataDir:         d.cfg.DataDir,
+		Upstreams:       upstreams,
+		FetchEnabled:    !d.cfg.NoListFetch,
+		RefreshInterval: time.Duration(d.cfg.ListRefreshHours) * time.Hour,
+		Logger:          d.log,
+		EffectiveFlags:  func(dev model.Device) uint32 { return d.effectiveFlags(dev, time.Now()) },
+		OnDoHQuery:      d.handleDoHQuery,
+	}, d.store)
+	if err != nil {
+		d.dnsErr = err
+		d.log.Printf("dns: initialize server: %v", err)
+		return
+	}
+	d.dnsSrv = srv
+}
+
+// DNSAddr returns the bound DNS listen address, or the configured address
+// before/without a successful bind.
+func (d *Daemon) DNSAddr() string {
+	d.dnsMu.RLock()
+	addr := d.dnsAddr
+	d.dnsMu.RUnlock()
+	if addr != "" {
+		return addr
+	}
+	return d.cfg.DNSAddr
+}
+
+// DNSListening reports whether the DNS sinkhole bound its sockets.
+func (d *Daemon) DNSListening() bool {
+	d.dnsMu.RLock()
+	defer d.dnsMu.RUnlock()
+	return d.dnsAddr != "" && d.dnsErr == nil
+}
+
+// DNSError returns the last DNS startup error, if any.
+func (d *Daemon) DNSError() error {
+	d.dnsMu.RLock()
+	defer d.dnsMu.RUnlock()
+	return d.dnsErr
+}
+
+// DNSServer exposes the DNS server (used by the API and tests).
+func (d *Daemon) DNSServer() *dns.Server { return d.dnsSrv }
+
+func (d *Daemon) setDNSState(addr string, err error) {
+	d.dnsMu.Lock()
+	d.dnsAddr = addr
+	d.dnsErr = err
+	d.dnsMu.Unlock()
+}
+
+// stopDNS shuts the DNS server down and drains pending DNS log rows. It is
+// idempotent and safe to call even if the server never started.
+func (d *Daemon) stopDNS() {
+	if d.dnsSrv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := d.dnsSrv.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		d.log.Printf("dns shutdown: %v", err)
+	}
 }
 
 // resolveNetwork determines the host IPv4 address and LAN subnet for the
@@ -166,6 +255,17 @@ func (d *Daemon) Info() map[string]any {
 		"ebpf_attached":         d.dp.Attached(),
 		"arp_intercept_enabled": d.cfg.EnableARPIntercept,
 		"uptime_seconds":        int64(time.Since(d.start).Seconds()),
+		"dns_addr":              d.DNSAddr(),
+		"dns_listening":         d.DNSListening(),
+	}
+	if err := d.DNSError(); err != nil {
+		info["dns_error"] = err.Error()
+	}
+	if d.enricher != nil {
+		info["geoip"] = d.enricher.Status()
+	}
+	if d.dnsSrv != nil {
+		info["dns_stats"] = d.dnsSrv.Stats()
 	}
 	if d.hostIP != nil {
 		info["host_ip"] = d.hostIP.String()
@@ -189,6 +289,23 @@ func (d *Daemon) Run(ctx context.Context) error {
 	runCtx, stopRun := context.WithCancel(ctx)
 	defer stopRun()
 	d.resolveNetwork()
+	if err := d.policy.Reload(runCtx); err != nil && runCtx.Err() == nil {
+		d.log.Printf("policy: load schedules: %v", err)
+	}
+
+	// Start the DNS sinkhole. A bind failure is not fatal: discovery, policy
+	// sync, and the API still run and the dashboard surfaces dns_error.
+	if d.dnsSrv != nil {
+		if err := d.dnsSrv.Start(runCtx); err != nil {
+			d.setDNSState("", err)
+			d.log.Printf("DNS sinkhole unavailable on %s: %v (API/policy still active)", d.cfg.DNSAddr, err)
+		} else {
+			d.setDNSState(d.dnsSrv.Addr(), nil)
+			d.log.Printf("DNS sinkhole listening on %s (upstreams: %s, rules: %d, fetch: %v)",
+				d.cfg.DNSAddr, d.cfg.UpstreamDNS, d.dnsSrv.Rules().Count(), !d.cfg.NoListFetch)
+		}
+	}
+	defer d.stopDNS()
 
 	sniffer := discovery.NewSniffer(d.cfg.Iface, d.newDiscoveryHandler(), d.log.Printf)
 	runErr := make(chan error, 1)
@@ -214,6 +331,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 		sniffer.Cleanup()
 		wg.Wait()
 	}()
+
+	// Log fatal DNS serve-loop errors without taking the daemon down.
+	if d.dnsSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case err, ok := <-d.dnsSrv.Errors():
+					if !ok {
+						return
+					}
+					d.log.Printf("dns server error: %v", err)
+				}
+			}
+		}()
+	}
 
 	// Event loop for ring-buffer security events.
 	wg.Add(1)
@@ -260,6 +396,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 
+	// DNS server shutdown happens in the deferred stopDNS; storage stays open
+	// until Close so pending DNS log rows can be flushed.
+
 	select {
 	case <-ctx.Done():
 		d.log.Printf("shutdown requested")
@@ -280,8 +419,14 @@ func (d *Daemon) Close() error {
 	var firstErr error
 	d.closeOnce.Do(func() {
 		close(d.closed)
+		d.stopDNS()
 		if d.dp != nil {
 			if err := d.dp.Close(); err != nil {
+				firstErr = err
+			}
+		}
+		if d.enricher != nil {
+			if err := d.enricher.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -312,6 +457,9 @@ func (d *Daemon) runRollup(ctx context.Context) {
 // keyed by current IP. Policies for IPs that are no longer assigned to a
 // device are removed so a recycled DHCP address never inherits old rules.
 func (d *Daemon) syncPolicies(ctx context.Context) {
+	if err := d.policy.Reload(ctx); err != nil && ctx.Err() == nil {
+		d.log.Printf("policy: reload schedules: %v", err)
+	}
 	devices, err := d.store.ListDevices(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -353,10 +501,12 @@ func (d *Daemon) syncPolicies(ctx context.Context) {
 	}
 }
 
-// effectiveFlags is extended by the policy engine (schedules) in later phases.
+// effectiveFlags is manual flags plus any active schedule restrictions.
 func (d *Daemon) effectiveFlags(dev model.Device, now time.Time) uint32 {
-	_ = now
-	return dev.ComputeManualFlags()
+	if d.policy == nil {
+		return dev.ComputeManualFlags()
+	}
+	return d.policy.EffectiveFlags(dev, now)
 }
 
 // flushTraffic drains kernel counters, attributes flows to devices, enriches
@@ -406,6 +556,19 @@ func (d *Daemon) flushTraffic(ctx context.Context, now time.Time) error {
 		}
 		d.enrichTraffic(&rec)
 		records = append(records, rec)
+		// Direct DNS-over-TLS (853) or plain DNS (53) flows to the internet
+		// mean the device is not using HomeSnitch's resolver.
+		if rec.DstPort == 853 || rec.DstPort == 53 {
+			channel := "plain-dns"
+			label := "plain DNS"
+			if rec.DstPort == 853 {
+				channel = "dot"
+				label = "DNS-over-TLS"
+			}
+			d.emitExternalDNSAlert(ctx, dev,
+				fmt.Sprintf("sent %s traffic directly to %s:%d instead of asking HomeSnitch", label, rec.DstIP, rec.DstPort),
+				map[string]any{"dst_ip": rec.DstIP, "dst_port": rec.DstPort, "proto": rec.Proto, "channel": channel})
+		}
 	}
 	if len(records) == 0 {
 		return nil
@@ -413,13 +576,24 @@ func (d *Daemon) flushTraffic(ctx context.Context, now time.Time) error {
 	return d.store.UpsertTrafficBatch(ctx, records)
 }
 
-// enrichTraffic adds GeoIP/ASN data when available. Real enrichment is wired
-// in with the GeoLite2 reader; absent databases leave the explicit
-// "Unresolved" marker added by storage.
+// enrichTraffic adds GeoIP/ASN context from the optional .mmdb databases.
+// Private addresses resolve to ("LAN", "Local network"); public addresses
+// missing from the databases stay empty so storage records its explicit
+// "Unresolved (Add GeoLite2 .mmdb)" marker.
 func (d *Daemon) enrichTraffic(rec *model.TrafficRecord) {
-	if ip := net.ParseIP(rec.DstIP); ip != nil && ip.IsPrivate() {
-		rec.Country = "LAN"
-		rec.ASNOrg = "Local network"
+	if d.enricher == nil {
+		if ip := net.ParseIP(rec.DstIP); ip != nil && ip.IsPrivate() {
+			rec.Country = "LAN"
+			rec.ASNOrg = "Local network"
+		}
+		return
+	}
+	country, org := d.enricher.Lookup(rec.DstIP)
+	if country != "" {
+		rec.Country = country
+	}
+	if org != "" {
+		rec.ASNOrg = org
 	}
 }
 
@@ -430,28 +604,60 @@ func (d *Daemon) handleKernelEvent(ctx context.Context, ev ebpf.Event) {
 	if err != nil {
 		return
 	}
-	now := time.Now().Unix()
 	switch ev.Type {
 	case ebpf.EventExternalDNS:
-		recent, _ := d.store.HasAlertSince(ctx, device.ID, model.AlertExternalDNS, now-3600)
-		if recent {
-			return
+		channel := "plain-dns"
+		if ev.DstPort == 853 {
+			channel = "dot"
 		}
-		d.emitAlert(ctx, model.Alert{
-			DeviceID:  device.ID,
-			AlertType: model.AlertExternalDNS,
-			Severity:  "warning",
-			Title:     "Device tried to bypass HomeSnitch DNS",
-			PlainMessage: fmt.Sprintf("%s (%s) sent a DNS query directly to %s instead of using HomeSnitch. "+
-				"Blocking telemetry is on for this device; consider quarantining it if this keeps happening.",
-				device.Name(), device.CurrentIP, ev.DstIP),
-			Metadata: map[string]any{"dst_ip": ev.DstIP, "dst_port": ev.DstPort, "proto": ebpf.ProtoName(ev.Proto)},
-		})
+		d.emitExternalDNSAlert(ctx, device,
+			fmt.Sprintf("sent a DNS query directly to %s:%d instead of using HomeSnitch", ev.DstIP, ev.DstPort),
+			map[string]any{"dst_ip": ev.DstIP, "dst_port": ev.DstPort, "proto": ebpf.ProtoName(ev.Proto), "channel": channel})
 	case ebpf.EventBlockedWAN:
 		d.log.Printf("kernel event: blocked WAN packet from %s to %s:%d", device.Name(), ev.DstIP, ev.DstPort)
 	case ebpf.EventLateralProbe:
 		d.log.Printf("kernel event: lateral probe from %s to %s:%d", device.Name(), ev.DstIP, ev.DstPort)
 	}
+}
+
+// handleDoHQuery is called by the DNS server when a known DoH/DoT endpoint
+// hostname was resolved for a device. It raises the same external-DNS alert
+// (rate-limited to one per device per hour).
+func (d *Daemon) handleDoHQuery(dev model.Device, domain, action string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d.emitExternalDNSAlert(ctx, dev,
+		fmt.Sprintf("looked up %s, a well-known encrypted DNS (DoH/DoT) endpoint", domain),
+		map[string]any{"domain": domain, "dns_action": action, "channel": "doh"})
+}
+
+// emitExternalDNSAlert persists an external-DNS alert at most once per device
+// per hour.
+func (d *Daemon) emitExternalDNSAlert(ctx context.Context, dev model.Device, reason string, meta map[string]any) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now().Unix()
+	recent, err := d.store.HasAlertSince(ctx, dev.ID, model.AlertExternalDNS, now-3600)
+	if err == nil && recent {
+		return
+	}
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["reason"] = reason
+	if _, ok := meta["channel"]; !ok {
+		meta["channel"] = "plain-dns"
+	}
+	d.emitAlert(ctx, model.Alert{
+		DeviceID:  dev.ID,
+		AlertType: model.AlertExternalDNS,
+		Severity:  "warning",
+		Title:     "Device tried to bypass HomeSnitch DNS",
+		PlainMessage: fmt.Sprintf("%s (%s) %s. HomeSnitch's DNS filtering only works while the device uses HomeSnitch as its resolver; if this keeps happening, consider quarantining the device.",
+			dev.Name(), dev.CurrentIP, reason),
+		Metadata: meta,
+	})
 }
 
 // emitAlert persists an alert, broadcasts it, and notifies configured channels
@@ -485,6 +691,10 @@ func (d *Daemon) newDiscoveryHandler() discovery.Handler {
 		dev, created, err := d.store.UpsertDiscovered(ctx, obs)
 		if err != nil {
 			return err
+		}
+		if d.dnsSrv != nil && obs.IP != "" {
+			// A new or moved device must be attributed immediately by DNS.
+			d.dnsSrv.InvalidateIP(obs.IP)
 		}
 		if created {
 			d.log.Printf("new device: %s %s (%s, class %s, vendor %s, type %s)", dev.ID, dev.CurrentIP, dev.PrimaryMAC, dev.PolicyClass, dev.Vendor, dev.DeviceType)

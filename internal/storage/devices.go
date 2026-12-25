@@ -410,6 +410,28 @@ func (s *Store) ListDomainOverrides(ctx context.Context, deviceID string) ([]mod
 	return out, rows.Err()
 }
 
+// ListAllDomainOverrides returns every per-device override with DeviceID set
+// to the owning device's primary MAC, the portable key used by config bundles.
+func (s *Store) ListAllDomainOverrides(ctx context.Context) ([]model.DomainOverride, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT d.primary_mac, o.domain, o.action, o.created_at
+		 FROM device_domain_overrides o JOIN devices d ON d.id = o.device_id
+		 ORDER BY d.primary_mac, o.domain`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.DomainOverride{}
+	for rows.Next() {
+		var o model.DomainOverride
+		if err := rows.Scan(&o.DeviceID, &o.Domain, &o.Action, &o.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
 // MergeDevices folds secondaryID into primaryID inside one transaction. It
 // preserves as much history as possible: DNS logs and alerts are re-parented,
 // traffic rows are added into colliding buckets, and secondary MACs are moved

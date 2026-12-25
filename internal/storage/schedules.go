@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -124,10 +125,20 @@ func (s *Store) ImportBundle(ctx context.Context, b model.ConfigBundle) error {
 	}
 	// Overrides and schedules are keyed by MAC / IDs; import them transactionally.
 	for _, o := range b.Overrides {
+		if strings.TrimSpace(o.Domain) == "" {
+			return fmt.Errorf("bundle: override for %q has an empty domain", o.DeviceID)
+		}
+		if o.Action != "allow" && o.Action != "block" {
+			return fmt.Errorf("bundle: override for %q has invalid action %q", o.Domain, o.Action)
+		}
+		createdAt := o.CreatedAt
+		if createdAt <= 0 {
+			createdAt = time.Now().Unix()
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO device_domain_overrides(device_id, domain, action, created_at)
 			SELECT id, ?, ?, ? FROM devices WHERE primary_mac=?
 			ON CONFLICT(device_id, domain) DO UPDATE SET action=excluded.action, created_at=excluded.created_at`,
-			o.Domain, o.Action, o.CreatedAt, normalizeMAC(o.DeviceID)); err != nil {
+			strings.ToLower(strings.TrimSuffix(strings.TrimSpace(o.Domain), ".")), o.Action, createdAt, normalizeMAC(o.DeviceID)); err != nil {
 			return err
 		}
 	}
@@ -148,16 +159,46 @@ func (s *Store) ImportBundle(ctx context.Context, b model.ConfigBundle) error {
 		}
 	}
 	for k, v := range b.Playbooks {
+		key, err := NormalizePlaybookKey(k)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO app_config(key,value,updated_at) VALUES(?,?,?)
 			ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-			playbookKey(k), fmt.Sprintf("%t", v), time.Now().Unix()); err != nil {
+			key, fmt.Sprintf("%t", v), time.Now().Unix()); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func playbookKey(k string) string { return "playbook." + k }
+// PlaybookSuffix is the app_config suffix for the lateral-scan auto-quarantine
+// playbook. Bundle playbook keys are class letters ("A".."D").
+const PlaybookSuffix = "auto_quarantine_lateral_scan"
+
+// PlaybookConfigKey returns the app_config key for a class playbook.
+func PlaybookConfigKey(class model.PolicyClass) string {
+	return "playbook." + string(class) + "." + PlaybookSuffix
+}
+
+// NormalizePlaybookKey normalizes a bundle playbook key into its app_config
+// key. It accepts a class letter ("A".."D") or a full
+// "playbook.<class>.auto_quarantine_lateral_scan" key.
+func NormalizePlaybookKey(k string) (string, error) {
+	trimmed := strings.TrimSpace(k)
+	upper := strings.ToUpper(trimmed)
+	if len(upper) == 1 && model.PolicyClass(upper).Valid() {
+		return PlaybookConfigKey(model.PolicyClass(upper)), nil
+	}
+	if lower := strings.ToLower(trimmed); strings.HasPrefix(lower, "playbook.") {
+		rest := strings.TrimPrefix(lower, "playbook.")
+		parts := strings.SplitN(rest, ".", 2)
+		if len(parts) == 2 && model.PolicyClass(strings.ToUpper(parts[0])).Valid() && parts[1] == PlaybookSuffix {
+			return PlaybookConfigKey(model.PolicyClass(strings.ToUpper(parts[0]))), nil
+		}
+	}
+	return "", fmt.Errorf("bundle: invalid playbook key %q (want class letter A-D)", k)
+}
 
 // Playbook returns whether an auto-quarantine playbook is enabled for a class.
 func (s *Store) Playbook(ctx context.Context, class model.PolicyClass) bool {

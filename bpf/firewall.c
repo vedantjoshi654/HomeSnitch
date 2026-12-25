@@ -223,9 +223,10 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir) {
         }
     }
 
-    if ((flags & FLAG_FLAG_EXT_DNS) && dport == 53) {
-        /* Any port-53 query that reaches this branch is addressed to a
-         * non-host resolver (host traffic already returned above). */
+    if ((flags & FLAG_FLAG_EXT_DNS) && (dport == 53 || dport == 853)) {
+        /* Any plain DNS (53) or DNS-over-TLS (853) packet that reaches this
+         * branch is addressed to a non-host resolver (host traffic already
+         * returned above). */
         emit_event(EVT_EXTERNAL_DNS, src_ip, dst_ip, dport, proto);
     }
 

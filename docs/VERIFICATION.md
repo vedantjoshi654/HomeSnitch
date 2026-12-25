@@ -51,4 +51,51 @@ kernel, no WSL distribution, no systemd, no Android device/emulator.
 - Kernel load/attach, TC filter blocking, `Checkpoint`/`TC_ACT_SHOT`, ring-buffer
   events, and stale-filter cleanup on a real veth/Linux kernel: **UNVERIFIED**
   (requires Linux with CAP_BPF/CAP_NET_ADMIN; no Linux host available).
-- Commit `4a25a1e`, annotated tag `checkpoint-phase-2`.
+- Commit `3f3afbc`, annotated tag `checkpoint-phase-2` (the first draft logged a
+  pre-amend hash; `3f3afbc` is the tagged commit).
+
+## Phase 3 — DNS sinkhole, enrichment, policy
+
+- `go test ./...` → `ok` for daemon, discovery, dns, ebpf, enrich, policy, storage
+  (`config`, `model`, `cmd` have no test files); `go vet ./...` clean.
+- DNS resolver on real loopback UDP/TCP sockets with local test upstreams: sinkhole
+  A/AAAA replies (never forwarded), NXDOMAIN pass-through, TTL cache with TTL rewrite,
+  UDP→TCP retry when the upstream answers TC=1, per-device allow/block overrides,
+  time-boxed bypass (`action:"bypassed"`, manual blocks still win), manual quarantine
+  and schedule quarantine via `EffectiveFlags` callback, batched DNS log rows flushed
+  on shutdown (0 dropped), daemon-level end-to-end test (telemetry sinkholed from the
+  built-in seeds, allowed domain answered by upstream, DoH hostname alert persisted
+  with 1-hour de-duplication, schedule quarantine applied to DNS and datapath flags).
+- Blocklist manager tested against `httptest` sources: fetch + validate + atomic cache
+  replace, HTTP 502 / empty-list failures keep the previous cache, offline reload with
+  downloads disabled, garbage HTML rejected.
+- Live fetch gate (`go test -tags livefetch -run TestLiveFetchRealLists ./internal/dns`,
+  2026-12-25): downloaded StevenBlack unified → 91,955 ads rules and OISD big wildcard
+  → 195,761 tracking rules in 1m2s; total 287,742 rules including 26 built-in telemetry
+  seeds; an offline manager reloaded the cache with the same 287,742 rules. The first
+  attempt failed because the 30 s HTTP timeout cut OISD off; the timeout was raised to
+  2 minutes (lists refresh in the background and keep the old cache on failure).
+- Policy tests: weekday windows (bit 0 = Monday), overnight windows crossing midnight,
+  `start == end` 24-hour windows, `effective = manual | schedule`, class and device
+  targets, playbook auto-quarantine of a laterally-scanning device only when the class
+  playbook is enabled, and signed bundle export → verify → import into a fresh store
+  (overrides keyed by primary MAC, canonical SHA-256 over sorted JSON; tampered,
+  bad-schema and malformed bundles rejected without side effects).
+- Enrichment tests use MaxMind's public `GeoIP2-City-Test.mmdb` and
+  `GeoLite2-ASN-Test.mmdb` (stored under `internal/enrich/testdata/`): ISO country and
+  ASN organization lookups, private/loopback → `LAN`/`Local network`, missing and
+  corrupt databases degrade to warnings; the daemon enriches traffic records through
+  the same reader and leaves unknown public IPs empty so storage records its
+  `Unresolved (Add GeoLite2 .mmdb)` marker.
+- `bpf/firewall.c` now emits the external-DNS event for dport 53 **or** 853 (DoT);
+  ELF objects were regenerated with clang 23.1.7 + bpf2go and
+  `go test ./internal/ebpf/...` passes. DoH hostname detection covers a built-in list
+  of well-known DoH/DoT endpoints and raises the same de-duplicated `external_dns`
+  alert.
+- Static `GOOS=linux CGO_ENABLED=0` builds: amd64 18,923,680 bytes, arm64 17,957,024
+  bytes (`-trimpath -ldflags "-s -w -X main.version=0.3.0-phase3"`), exit 0.
+- Real-router DNS traffic, port-853 blocking/event delivery on a live kernel, and
+  operator-supplied production GeoLite2 databases: **UNVERIFIED** (no Linux router or
+  licensed `.mmdb` files on the build host; loopback sockets and MaxMind test databases
+  were used instead).
+- Commit `725ac2c`, annotated tag `checkpoint-phase-3`.
