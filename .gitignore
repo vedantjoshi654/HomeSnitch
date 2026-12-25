@@ -1,0 +1,45 @@
+# binaries
+/bin/
+*.exe
+*.test
+*.out
+
+# runtime state
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# generated eBPF objects / bindings
+*.o
+internal/ebpf/firewall_bpfel.go
+internal/ebpf/firewall_bpfeb.go
+!internal/ebpf/.keep
+
+# generated frontend output copied for embedding
+internal/api/webdist/*
+!internal/api/webdist/.gitkeep
+
+# frontend
+web/node_modules/
+web/dist/
+web/.vite/
+
+# android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.jks
+
+# secrets / local lists
+*.mmdb
+.env
+config.local.json
+
+# OS
+.DS_Store
+Thumbs.db
