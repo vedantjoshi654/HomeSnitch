@@ -98,4 +98,4 @@ kernel, no WSL distribution, no systemd, no Android device/emulator.
   operator-supplied production GeoLite2 databases: **UNVERIFIED** (no Linux router or
   licensed `.mmdb` files on the build host; loopback sockets and MaxMind test databases
   were used instead).
-- Commit `725ac2c`, annotated tag `checkpoint-phase-3`.
+- Commit `a5c1842` (Phase 3 code commit; this documentation follow-up carries the hash), annotated tag `checkpoint-phase-3`.
