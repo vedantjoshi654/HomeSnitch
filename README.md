@@ -1,33 +1,84 @@
+<div align="center">
+
 # HomeSnitch
 
-**HomeSnitch** is a single-binary local network guardian and privacy firewall for **Linux**, **Windows**, and **Android**. It combines passive device discovery, kernel/OS-level packet enforcement (`eBPF/TC` on Linux, dynamic `WFP + Npcap` on Windows), a compact-trie local DNS sinkhole, behavioral anomaly detection, an embedded mobile-first React PWA, and an optional standalone no-root Android companion app (`VpnService`).
+### Local Network Guardian & Zero-Root Privacy Firewall for Linux, Windows & Android
+
+Passive device discovery · Kernel eBPF/TC & Windows WFP enforcement · Compact-trie DNS sinkhole · Behavioral anomaly engine · Standalone Android `VpnService`
+
+[![Linux eBPF](https://img.shields.io/badge/Linux-eBPF%2FTC%205.8%2B-emerald?style=for-the-badge&logo=linux&logoColor=white)](#-quick-start)
+[![Windows WFP](https://img.shields.io/badge/Windows-WFP%20%2B%20Npcap-06b6d4?style=for-the-badge&logo=windows&logoColor=white)](#-quick-start)
+[![Android 7+](https://img.shields.io/badge/Android-7.0%2B%20No--Root%20VPN-3ddc84?style=for-the-badge&logo=android&logoColor=black)](#-quick-start)
+[![Go Static](https://img.shields.io/badge/Go-CGO__ENABLED%3D0-00ADD8?style=for-the-badge&logo=go&logoColor=white)](#-architecture)
+[![Releases](https://img.shields.io/github/v/release/vedantjoshi654/HomeSnitch?style=for-the-badge&color=f59e0b&label=Download)](https://github.com/vedantjoshi654/HomeSnitch/releases/latest)
+
+</div>
 
 ---
 
-## Problem Statement
+## Download Ready-to-Run Builds
 
-Modern home and small-office networks are full of opaque, chatty devices—smart TVs, IP cameras, smart plugs, printers, phones, and laptops—operating behind a black-box router:
+Grab pre-built binaries and the signed Android APK directly from [**GitHub Releases**](https://github.com/vedantjoshi654/HomeSnitch/releases/latest):
 
-1. **Zero Visibility:** Standard consumer and ISP routers do not tell you which device is uploading gigabytes at 3:00 AM, scanning other devices on your Wi-Fi, or phoning home to unknown ASNs/countries.
-2. **Locked ISP Routers:** Many ISP-provided routers lock down DNS settings or prevent installing custom firmware like OpenWrt.
-3. **DNS & Telemetry Bypasses:** Apps and IoT devices increasingly ignore DHCP DNS by hardcoding public resolvers (`8.8.8.8`, `1.1.1.1`) or using encrypted DNS-over-HTTPS (DoH) / DNS-over-TLS (DoT) and CNAME cloaking.
-4. **All-or-Nothing Controls:** Breaking an app with a strict blocklist usually leaves users disabling ad-blocking altogether instead of temporarily bypassing and inspecting which domain broke.
-5. **Roaming Blindness:** Leaving home Wi-Fi drops LAN protection completely unless your phone also carries an independent, low-battery local DNS firewall.
+| Platform | Artifact | Notes |
+| --- | --- | --- |
+| **Android (7.0+)** | `HomeSnitch-1.0.0-debug.apk` | Standalone no-root DNS firewall + LAN/Tailscale QR remote |
+| **Windows (x64)** | `homesnitch-windows-amd64.exe` | Single static binary (`WFP + Npcap + IP Helper + Embedded PWA`) |
+| **Linux (x64 / ARM64)** | `homesnitch-linux-amd64` / `arm64` | Single static binary (`clsact eBPF/TC + AF_PACKET + Embedded PWA`) |
 
 ---
 
-## Our Solution
+## Why HomeSnitch?
 
-HomeSnitch solves this with a **zero-CGO, single-binary daemon** for Linux and Windows plus a **standalone-capable Android app**:
+| The Problem | Our Solution |
+| --- | --- |
+| **Opaque LAN & IoT chatter:** Consumer routers don't show which smart TV or camera is uploading at 3 AM or scanning your Wi-Fi. | **Passive Fingerprinting:** Inspects ARP, DHCP (Options 12/55/60), mDNS, and SSDP to auto-classify devices into **Class A/B/C/D** with plain-English alerts. |
+| **Locked ISP routers:** Many ISP gateways lock DNS settings and block custom firmware. | **Host-Level Enforcement:** Runs on any Linux/Windows box with `clsact` eBPF/TC or dynamic Windows WFP, plus opt-in selective ARP redirection. |
+| **Hardcoded DNS & DoH/DoT bypasses:** Devices ignore DHCP DNS (`8.8.8.8`, port 853, DoH, CNAME cloaking). | **Kernel + DNS Guard:** Flags external port 53/853/443 DoH bypasses in the datapath, blocks `use-application-dns.net`, and strips CNAME-cloaked trackers. |
+| **All-or-nothing adblocking:** Strict lists break apps until you turn off filtering completely. | **15-Min "Something Broke?" Bypass:** Temporarily pauses filtering for one device and highlights the exact unblocked domains for 1-tap allowlisting. |
+| **Unprotected roaming:** Leaving home Wi-Fi drops your LAN firewall. | **Standalone Android Shield:** No-root DNS-only `VpnService` (`10.255.255.1/32`) filters ads/trackers on cellular & public Wi-Fi at native speed. |
 
-- **Passive Fingerprinting & Auto-Classification:** Listens to ARP, DHCP (Options 12/55/60), mDNS (`PTR`/`SRV`/`TXT`), and SSDP without active port-scanning floods, grouping devices into **Class A (Family)**, **Class B (Media)**, **Class C (Smart Home / IoT)**, and **Class D (Unknown / Guest)** with randomized-MAC merge suggestions.
-- **Fast Kernel / OS Datapath:**
-  - **Linux:** Attaches CO-RE `clsact` **eBPF/TC** ingress & egress classifiers (`BPF_MAP_TYPE_LRU_HASH`, `PERCPU_ARRAY`, `RINGBUF`) to count flows, drop WAN/all traffic per device, and detect lateral LAN probes & port-53/853/443 DoH bypasses in real time.
-  - **Windows:** Uses a crash-safe dynamic **Windows Filtering Platform (`fwpuclnt.dll`)** session combined with optional **Npcap (`wpcap.dll`)** and IP Helper (`iphlpapi.dll`) APIs.
-- **Compact-Trie DNS Sinkhole (`miekg/dns`):** Compiles 250k+ StevenBlack/OISD rules into a pointer-free CSR arena suffix trie (~9.66 MB heap delta, < 1 ms cached latency), supports UDP/DoT/DoH upstreams, strips CNAME-cloaked trackers, blocks browser DoH canary (`use-application-dns.net`), and protects undiscovered clients from query #1.
-- **"Something Broke?" 15-Minute Bypass:** One tap temporarily pauses filtering for a device while logging the exact blocked domains so you can **Always Allow** the single domain that fixed the app.
-- **Plain-English Anomaly & Privacy Engine:** Turns raw metrics into clear alerts (7-day upload spikes, new-country IoT connections, 10-second lateral scans with auto-quarantine playbooks, periodic beaconing CV, and Shannon-entropy DGA detection) plus a **7-Day Household Privacy Receipt**.
-- **Standalone + Paired Android Companion:** Works **100% standalone** on any Android 7.0+ phone via a DNS-only `VpnService` (`10.255.255.1/32` so regular TCP/UDP stays at native speed) with DoH upstreams, CNAME-cloaking guard, per-app split-tunnel exclusions, and a local Wi-Fi mDNS/SSDP scanner—and pairs via QR code for automatic **LAN → Tailscale** failover control of your home network.
+---
+
+## Key Capabilities
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### Kernel & OS Enforcement
+- **Linux eBPF/TC (`clsact`):** Bidirectional `policy_map`, per-CPU `stats_map`, kernel `doh_ip_map`, and ring-buffer lateral-scan events.
+- **Windows WFP + Npcap:** Crash-safe `FWPM_SESSION_FLAG_DYNAMIC` filtering with `wpcap.dll` L2 capture & `iphlpapi.dll` fallback.
+- **Fail-Safe Networking:** `--cleanup-only` (`ExecStopPost`), dynamic WFP teardown, and 5-packet ARP restore on exit.
+
+</td>
+<td width="50%" valign="top">
+
+### High-Speed DNS Sinkhole
+- **Compact CSR Arena Trie:** 250k+ StevenBlack/OISD rules in ~9.66 MB heap delta with < 1 ms cached lookup latency.
+- **Encrypted Upstreams:** UDP, DNS-over-TLS (`tls://`), and RFC 8484 DNS-over-HTTPS (`https://`).
+- **Undiscovered Client Guard:** Protects localhost and new devices from query #1 before ARP/DHCP completes.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Behavioral & Anomaly Engine
+- **7-Day Rolling Baseline:** Detects upload spikes, new-country IoT traffic, periodic C2 beaconing (CV), and high-entropy DGA domains.
+- **Auto-Quarantine Playbooks:** Locks down Class C/D devices on 10-second lateral port scans.
+- **Sleep Mode & Weekly Receipt:** Midnight-crossing schedules, SHA-256 config bundles, and 7-day privacy hygiene scores.
+
+</td>
+<td width="50%" valign="top">
+
+### Embedded PWA & Android App
+- **Single-Binary React PWA:** Live 5s WebSocket throughput sparklines, device controls, alerts, and QR pairing served via `//go:embed`.
+- **Android Companion (Compose):** Works **100% standalone** (DoH, OISD/StevenBlack sync, per-app split-tunneling, Wi-Fi mDNS/SSDP scanner) or pairs via **LAN → Tailscale** failover.
+
+</td>
+</tr>
+</table>
 
 ---
 
@@ -36,33 +87,76 @@ HomeSnitch solves this with a **zero-CGO, single-binary daemon** for Linux and W
 ```mermaid
 flowchart LR
     LAN["LAN Devices (ARP / DHCP / mDNS / SSDP)"] --> DISC["Passive Discovery & OUI Classifier"]
-    LAN --> DP["Kernel Datapath (Linux eBPF TC / Windows WFP+Npcap)"]
-    LAN --> DNS["Local DNS Sinkhole (CSR Trie + DoH/DoT + CNAME Guard)"]
+    LAN --> DP["Datapath (Linux eBPF TC / Windows WFP+Npcap)"]
+    LAN --> DNS["DNS Sinkhole (CSR Trie + DoH/DoT + CNAME Guard)"]
 
-    DP -->|"5s Flow Deltas + Ringbuf"| CORE["Enrichment (GeoIP/ASN/Domain) & Anomaly Engine"]
+    DP -->|"5s Flow Deltas + Ringbuf"| CORE["GeoIP/ASN Enrichment & Anomaly Engine"]
     DNS -->|"Logs + DoH Alerts"| CORE
     DISC --> DB["SQLite (WAL Mode)"]
     CORE --> DB
-    CORE -->|"5s WebSocket Ticks & Alerts"| API["REST + WebSocket + Embedded React PWA"]
+    CORE -->|"5s WebSocket Ticks & Alerts"| API["REST + WS + Embedded React PWA"]
     API <-->|"LAN / Tailscale QR Failover"| AND["Android App (Compose + Standalone VpnService)"]
 ```
 
 ---
 
-## Key Features
+## Quick Start
 
-- **Cross-Platform Native Enforcement:** `CGO_ENABLED=0` static binaries for `linux/amd64`, `linux/arm64`, and `windows/amd64`, plus native Android APK (`minSdk 24`, `targetSdk 34`).
-- **Fail-Safe Networking First:** Startup/shutdown TC filter cleanup (`--cleanup-only` for systemd `ExecStopPost`), dynamic Windows WFP sessions (`FWPM_SESSION_FLAG_DYNAMIC`), and opt-in selective ARP interception that restores 5 corrective ARP packets on exit.
-- **Policy & Sleep Mode Engine:** Class defaults, per-device overrides, midnight-crossing Sleep Mode schedules, auto-quarantine playbooks, and SHA-256 signed JSON config export/import bundles.
-- **Embedded React PWA:** Served directly from the Go binary (`//go:embed`) with live 5-second WebSocket throughput sparklines, device detail pages, alerts queue, weekly receipt, and QR pairing.
-- **Optional Telegram Alerts:** Bounded async webhook delivery with 60s rate-limiting (bypassed by `critical` alerts) and HTTP 429 retry-after backoff.
+### Linux Host
+```bash
+make env-check       # Verify kernel >= 5.8, BTF, clang, bpftool, Go, Node
+make vmlinux         # Dump bpf/vmlinux.h from running kernel BTF
+make generate        # Compile eBPF C via bpf2go
+make build           # Build React PWA + CGO_ENABLED=0 static binary -> bin/homesnitch
+sudo ./bin/homesnitch --iface eth0 --data-dir /var/lib/homesnitch
+```
+> **Non-root dev mode:** `./bin/homesnitch --dns-addr 127.0.0.1:5353 --http-addr 127.0.0.1:8080 --data-dir ./data`
+
+### Windows Host
+```powershell
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin\homesnitch.exe .\cmd\homesnitch
+.\bin\homesnitch.exe --dns-addr :53 --http-addr :8080 --data-dir .\data
+```
+
+### Android Companion (`android/`)
+```powershell
+cd android
+.\gradlew.bat test assembleDebug --no-daemon
+```
+Install `HomeSnitch-1.0.0-debug.apk` on Android 7.0+:
+- **Standalone:** Open **Shield → No-Root DNS Firewall** → tap **Sync Rules**.
+- **Paired:** Open HomeSnitch Web UI → **Settings → Android Companion QR Pairing** and scan from the **Pair** tab.
 
 ---
 
-## Monorepo Layout
+<details>
+<summary><strong>CLI Reference, Environment Variables & systemd Deployment</strong></summary>
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `--iface` | auto (default route) | LAN interface for capture and TC / WFP |
+| `--data-dir` | `./data` | SQLite DB, list cache, GeoIP, exports |
+| `--http-addr` | `:8080` | REST + WebSocket + embedded PWA |
+| `--dns-addr` | `:53` | DNS sinkhole (`:5353` for non-root dev) |
+| `--upstream-dns` | `1.1.1.1:53,9.9.9.9:53` | `tls://host:853` (DoT), `https://...` (DoH) |
+| `--enable-arp-intercept` | `false` | Opt-in; requires per-device toggle + IP forwarding |
+| `--telegram-token`, `--telegram-chat-id` | empty | Optional rate-limited alert webhook |
+| `--cleanup-only` | `false` | Remove stale HomeSnitch TC filters and exit |
+| `--no-ebpf` | `false` | Disable kernel enforcement (dev mode) |
+| `--no-list-fetch` | `false` | Use cached/built-in blocklists only |
+
+All flags accept `HOMESNITCH_*` environment variables or `--config <file.json|yaml>`.
+
+`deploy/homesnitch.service` runs with least-privilege capabilities (`CAP_BPF CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE`) and sets `ExecStopPost=/usr/local/bin/homesnitch --cleanup-only`.
+
+</details>
+
+<details>
+<summary><strong>Monorepo Structure</strong></summary>
 
 ```text
 homesnitch/
+├── .github/workflows/ # Automated GitHub Release (APK + binaries) & GHCR Package builds
 ├── bpf/               # eBPF C datapath (firewall.c, common.h, CO-RE headers)
 ├── cmd/homesnitch/    # Single-binary daemon entrypoint & CLI tests
 ├── deploy/            # systemd unit (homesnitch.service)
@@ -84,73 +178,10 @@ homesnitch/
 └── android/           # Kotlin + Jetpack Compose + no-root VpnService app
 ```
 
----
-
-## Quick Start
-
-### 1. Linux Host
-
-```bash
-make env-check       # kernel >= 5.8, BTF, clang/bpftool/go/node
-make vmlinux         # dump bpf/vmlinux.h from running kernel BTF
-make generate        # bpf2go -> internal/ebpf/firewall_bpf*.go
-make build           # web/dist + CGO_ENABLED=0 static binary -> bin/homesnitch
-sudo ./bin/homesnitch --iface eth0 --data-dir /var/lib/homesnitch
-```
-
-Non-root development mode:
-
-```bash
-./bin/homesnitch --dns-addr 127.0.0.1:5353 --http-addr 127.0.0.1:8080 --data-dir ./data
-```
-
-### 2. Windows Host
-
-```powershell
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin\homesnitch.exe .\cmd\homesnitch
-.\bin\homesnitch.exe --dns-addr :53 --http-addr :8080 --data-dir .\data
-```
-
-Auto-detects the default-route interface via `iphlpapi.dll` and uses dynamic WFP (`fwpuclnt.dll`) + optional Npcap (`wpcap.dll`) + `SendARP` + mDNS/SSDP discovery.
-
-### 3. Android Companion (`android/`)
-
-```powershell
-cd android
-.\gradlew.bat test assembleDebug --no-daemon
-```
-
-Copy `android/app/build/outputs/apk/debug/HomeSnitch-1.0.0-debug.apk` to your smartphone:
-- **Standalone Mode:** Open **Shield → No-Root DNS Firewall** → tap **Sync Rules** to filter ads/trackers/malware across all apps over Wi-Fi and cellular.
-- **Paired Mode:** Open HomeSnitch Web UI → **Settings → Android Companion QR Pairing** and scan the QR code from the **Pair** tab.
+</details>
 
 ---
 
-## CLI Reference
+## Verification
 
-| Flag | Default | Notes |
-| --- | --- | --- |
-| `--iface` | auto (default route) | LAN interface for capture and TC / WFP |
-| `--data-dir` | `./data` | SQLite DB, list cache, GeoIP, exports |
-| `--http-addr` | `:8080` | REST + WebSocket + embedded PWA |
-| `--dns-addr` | `:53` | DNS sinkhole (`:5353` for non-root dev) |
-| `--upstream-dns` | `1.1.1.1:53,9.9.9.9:53` | `tls://host:853` (DoT), `https://...` (DoH) |
-| `--enable-arp-intercept` | `false` | Opt-in; requires per-device toggle + IP forwarding |
-| `--telegram-token`, `--telegram-chat-id` | empty | Optional rate-limited alert webhook |
-| `--cleanup-only` | `false` | Remove stale HomeSnitch TC filters and exit |
-| `--no-ebpf` | `false` | Disable kernel enforcement (dev mode) |
-| `--no-list-fetch` | `false` | Use cached/built-in blocklists only |
-
-All flags accept `HOMESNITCH_*` environment variables (e.g., `HOMESNITCH_DNS_ADDR=:5353`) or `--config <file.json|yaml>`.
-
----
-
-## Deployment (Linux systemd)
-
-`deploy/homesnitch.service` runs the daemon with least-privilege capabilities (`CAP_BPF CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE`) and sets `ExecStopPost=/usr/local/bin/homesnitch --cleanup-only` so even a `SIGKILL`/OOM leaves zero lingering TC filters.
-
----
-
-## Verification Status
-
-See [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for full test transcripts (`go test -count=1 ./...`, `go vet ./...`, `CGO_ENABLED=0` cross-builds, 10k-query daemon soak, live Windows binary smoke test, frontend `format.test.ts` + `vite build`, and Android `.\gradlew.bat test assembleDebug`), along with Linux-kernel and physical-hardware gates explicitly marked **UNVERIFIED** on the Windows build host.
+Full command outputs (`go test -count=1 ./...` across all 13 testable packages, Windows & Linux `go vet ./...`, `CGO_ENABLED=0` cross-builds, 10k-query daemon soak, live Windows binary smoke test, frontend `format.test.ts` + `vite build`, and Android `.\gradlew.bat test assembleDebug` 8/8 tests) along with unverified Linux-kernel and hardware gates are documented in [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
