@@ -45,6 +45,12 @@ type Config struct {
 	// (and not sinkholed) for a known device, so the daemon can raise an
 	// external-DNS alert. The action argument is "allowed" or "bypassed".
 	OnDoHQuery func(dev model.Device, domain, action string)
+	// OnResolved is called for upstream A/AAAA answers so flow records can
+	// correlate external destination IPs back to queried hostnames.
+	OnResolved func(ip, domain string, ttl time.Duration)
+	// OnDNSAnomaly is called when a device queries a suspicious domain
+	// (such as potential DNS tunneling or CNAME cloaking).
+	OnDNSAnomaly func(dev model.Device, domain, reason string)
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -156,7 +162,7 @@ func NewServer(cfg Config, store *storage.Store) (*Server, error) {
 		cfg:       cfg,
 		store:     store,
 		lists:     lists,
-		cache:     NewCache(4096),
+		cache:     NewCache(10000),
 		upstreams: append([]config.Upstream(nil), cfg.Upstreams...),
 		logs:      make(chan model.DNSLog, 8192),
 		errCh:     make(chan error, 4),
@@ -297,6 +303,17 @@ func (s *Server) InvalidateIP(ip string) {
 	s.devMu.Lock()
 	delete(s.devCache, ip)
 	s.devMu.Unlock()
+}
+
+// InvalidateAll drops every cached device and override lookup. Used after a
+// configuration bundle import changes many devices at once.
+func (s *Server) InvalidateAll() {
+	s.devMu.Lock()
+	s.devCache = map[string]cachedDevice{}
+	s.devMu.Unlock()
+	s.ovMu.Lock()
+	s.ovCache = map[string]overrideCacheEntry{}
+	s.ovMu.Unlock()
 }
 
 // InvalidateOverrides drops cached domain overrides for a device.
@@ -440,6 +457,9 @@ func (s *Server) deviceForIP(ip string, now time.Time) (model.Device, bool) {
 }
 
 func (s *Server) rulesForDevice(dev model.Device, now time.Time) []overrideRule {
+	if dev.ID == "" {
+		return nil
+	}
 	s.ovMu.Lock()
 	if e, ok := s.ovCache[dev.ID]; ok && now.Before(e.expires) {
 		rules := e.rules
@@ -512,6 +532,9 @@ func (s *Server) decide(dev model.Device, domain string, now time.Time) decision
 		return decision{Action: "allowed", Category: "override"}
 	}
 	if listed {
+		if !dev.BlockTelemetry && listedCat == "telemetry" {
+			return decision{Action: "allowed", Category: "clean"}
+		}
 		if dev.BypassUntil > now.Unix() {
 			return decision{Action: "bypassed", Category: listedCat}
 		}
@@ -549,10 +572,110 @@ func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 	domain := NormalizeDomain(q.Name)
 	clientIP := remoteIP(w.RemoteAddr())
 	dev, known := s.deviceForIP(clientIP, now)
-	dec := decision{Action: "allowed", Category: "clean"}
-	if known && domain != "" {
-		dec = s.decide(dev, domain, now)
+	policyDev := dev
+	if !known {
+		// Apply default household DNS protection before a device row exists
+		// (for example localhost checks or first packets prior to ARP/DHCP).
+		policyDev = model.Device{BlockTelemetry: true}
 	}
+	dec := decision{Action: "allowed", Category: "clean"}
+	if domain != "" {
+		dec = s.decide(policyDev, domain, now)
+	}
+
+	// Browser DoH canary ("use-application-dns.net"): reply NXDOMAIN when the
+	// device has telemetry/DNS protection on and no explicit allow override so
+	// browsers stay on HomeSnitch's DNS shield instead of bypassing silently.
+	if domain == "use-application-dns.net" && policyDev.BlockTelemetry && dec.Category != "override" && policyDev.BypassUntil <= now.Unix() {
+		s.totalQueries.Add(1)
+		s.blockedQueries.Add(1)
+		if known {
+			s.enqueueLog(model.DNSLog{
+				TS: now.Unix(), DeviceID: dev.ID, Domain: domain,
+				QType: qtypeString(q.Qtype), Category: "telemetry", Action: "blocked",
+			})
+		}
+		m := new(mdns.Msg)
+		m.SetRcode(r, mdns.RcodeNameError)
+		_ = w.WriteMsg(m)
+		return
+	}
+
+	if dec.Sinkhole {
+		s.recordDecision(known, dev, domain, q, dec, now)
+		s.writeSinkhole(w, r, q)
+		return
+	}
+
+	// Encrypted-DNS (DoH/DoT) endpoint lookups that were not sinkholed are a
+	// bypass hint: raise it after the reply is on its way.
+	if known && domain != "" && s.cfg.OnDoHQuery != nil && (dec.Action == "allowed" || dec.Action == "bypassed") && IsDoHHost(domain) {
+		devCopy, dom, act := dev, domain, dec.Action
+		go s.cfg.OnDoHQuery(devCopy, dom, act)
+	}
+
+	edns := r.IsEdns0()
+	doBit := edns != nil && edns.Do()
+	var reply *mdns.Msg
+	fromCache := false
+	if r.RecursionDesired && !doBit {
+		if cached, ok := s.cache.Get(domain, q.Qtype, now); ok {
+			cached.Id = r.Id
+			cached.Response = true
+			cached.Question = []mdns.Question{q}
+			cached.RecursionDesired = r.RecursionDesired
+			reply = cached
+			fromCache = true
+		}
+	}
+	if reply == nil {
+		var err error
+		reply, err = s.exchange(r)
+		if err != nil {
+			s.recordDecision(known, dev, domain, q, dec, now)
+			s.cfg.Logger.Printf("dns: resolve %s %s: %v", domain, qtypeString(q.Qtype), err)
+			m := new(mdns.Msg)
+			m.SetRcode(r, mdns.RcodeServerFailure)
+			_ = w.WriteMsg(m)
+			return
+		}
+		reply.Id = r.Id
+	}
+
+	// CNAME Cloaking Guard: if an allowed non-overridden query resolves via a
+	// CNAME chain pointing into a blocked tracker/telemetry host, sinkhole it.
+	if domain != "" && dec.Action == "allowed" && dec.Category != "override" && policyDev.BypassUntil <= now.Unix() {
+		if cloakedTarget, cloakedCat := s.checkCNAMECloak(policyDev, reply, now); cloakedTarget != "" {
+			if policyDev.BlockTelemetry || cloakedCat != "telemetry" {
+				cloakDec := decision{Action: "blocked", Category: "cname-cloak", Sinkhole: true}
+				s.recordDecision(known, dev, domain, q, cloakDec, now)
+				if known && s.cfg.OnDNSAnomaly != nil {
+					devCopy, dom := dev, domain
+					go s.cfg.OnDNSAnomaly(devCopy, dom, "CNAME cloak -> "+cloakedTarget)
+				}
+				s.writeSinkhole(w, r, q)
+				return
+			}
+		}
+	}
+
+	s.recordDecision(known, dev, domain, q, dec, now)
+	if !fromCache && r.RecursionDesired && !doBit {
+		if ttl := answerTTL(reply, now); ttl > 0 {
+			s.cache.Put(domain, q.Qtype, reply, ttl, now)
+		}
+	}
+	if s.cfg.OnResolved != nil && reply.Rcode == mdns.RcodeSuccess && domain != "" {
+		s.notifyResolved(domain, reply)
+	}
+	if known && len(domain) >= 28 && dec.Action == "allowed" && s.cfg.OnDNSAnomaly != nil {
+		devCopy, dom := dev, domain
+		go s.cfg.OnDNSAnomaly(devCopy, dom, "")
+	}
+	_ = w.WriteMsg(reply)
+}
+
+func (s *Server) recordDecision(known bool, dev model.Device, domain string, q mdns.Question, dec decision, now time.Time) {
 	s.totalQueries.Add(1)
 	switch dec.Action {
 	case "blocked":
@@ -572,45 +695,53 @@ func (s *Server) ServeDNS(w mdns.ResponseWriter, r *mdns.Msg) {
 			Action:   dec.Action,
 		})
 	}
-	if dec.Sinkhole {
-		s.writeSinkhole(w, r, q)
-		return
-	}
-	// Encrypted-DNS (DoH/DoT) endpoint lookups that were not sinkholed are a
-	// bypass hint: raise it after the reply is on its way.
-	if known && domain != "" && s.cfg.OnDoHQuery != nil && (dec.Action == "allowed" || dec.Action == "bypassed") && IsDoHHost(domain) {
-		devCopy, dom, act := dev, domain, dec.Action
-		go s.cfg.OnDoHQuery(devCopy, dom, act)
-	}
+}
 
-	edns := r.IsEdns0()
-	doBit := edns != nil && edns.Do()
-	if r.RecursionDesired && !doBit {
-		if cached, ok := s.cache.Get(domain, q.Qtype, now); ok {
-			cached.Id = r.Id
-			cached.Response = true
-			cached.Question = []mdns.Question{q}
-			cached.RecursionDesired = r.RecursionDesired
-			if err := w.WriteMsg(cached); err == nil {
-				return
+func (s *Server) checkCNAMECloak(dev model.Device, reply *mdns.Msg, now time.Time) (string, string) {
+	if reply == nil {
+		return "", ""
+	}
+	rules := s.lists.Rules()
+	var overrides []overrideRule
+	loadedOverrides := false
+	for _, rr := range reply.Answer {
+		cn, ok := rr.(*mdns.CNAME)
+		if !ok {
+			continue
+		}
+		target := NormalizeDomain(cn.Target)
+		if target == "" {
+			continue
+		}
+		cat, matched := rules.Match(target)
+		if !matched {
+			continue
+		}
+		if !loadedOverrides {
+			overrides = s.rulesForDevice(dev, now)
+			loadedOverrides = true
+		}
+		if matchOverride(overrides, target) == "allow" {
+			continue
+		}
+		return target, cat
+	}
+	return "", ""
+}
+
+func (s *Server) notifyResolved(domain string, reply *mdns.Msg) {
+	for _, rr := range reply.Answer {
+		switch v := rr.(type) {
+		case *mdns.A:
+			if v.A != nil {
+				s.cfg.OnResolved(v.A.String(), domain, time.Duration(v.Hdr.Ttl)*time.Second)
+			}
+		case *mdns.AAAA:
+			if v.AAAA != nil {
+				s.cfg.OnResolved(v.AAAA.String(), domain, time.Duration(v.Hdr.Ttl)*time.Second)
 			}
 		}
 	}
-	reply, err := s.exchange(r)
-	if err != nil {
-		s.cfg.Logger.Printf("dns: resolve %s %s: %v", domain, qtypeString(q.Qtype), err)
-		m := new(mdns.Msg)
-		m.SetRcode(r, mdns.RcodeServerFailure)
-		_ = w.WriteMsg(m)
-		return
-	}
-	reply.Id = r.Id
-	if r.RecursionDesired && !doBit {
-		if ttl := answerTTL(reply, now); ttl > 0 {
-			s.cache.Put(domain, q.Qtype, reply, ttl, now)
-		}
-	}
-	_ = w.WriteMsg(reply)
 }
 
 func (s *Server) writeSinkhole(w mdns.ResponseWriter, r *mdns.Msg, q mdns.Question) {

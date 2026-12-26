@@ -119,11 +119,13 @@ type Upstream struct {
 	Network    string // udp or tcp
 	Address    string
 	TLS        bool
+	HTTPS      bool
 	ServerName string
 }
 
 // Upstreams parses the comma-separated upstream list. Plain entries are
-// host[:port] UDP resolvers; tls:// entries use DNS-over-TLS on port 853.
+// host[:port] UDP resolvers; tls:// enables DNS-over-TLS on port 853;
+// https:// enables RFC 8484 DNS-over-HTTPS.
 func Upstreams(spec string) ([]Upstream, error) {
 	parts := strings.Split(spec, ",")
 	out := make([]Upstream, 0, len(parts))
@@ -133,7 +135,12 @@ func Upstreams(spec string) ([]Upstream, error) {
 			continue
 		}
 		u := Upstream{Network: "udp", Address: p}
-		if strings.HasPrefix(p, "tls://") {
+		switch {
+		case strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "http://"):
+			u.Network = "https"
+			u.HTTPS = true
+			u.Address = p
+		case strings.HasPrefix(p, "tls://"):
 			host := strings.TrimPrefix(p, "tls://")
 			u.TLS = true
 			u.ServerName = host
@@ -144,7 +151,7 @@ func Upstreams(spec string) ([]Upstream, error) {
 			if h, _, ok := strings.Cut(host, ":"); ok {
 				u.ServerName = h
 			}
-		} else if !strings.Contains(p, ":") {
+		case !strings.Contains(p, ":"):
 			u.Address = p + ":53"
 		}
 		out = append(out, u)

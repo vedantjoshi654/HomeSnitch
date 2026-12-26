@@ -44,6 +44,16 @@ func (p *Processor) ProcessFrame(ctx context.Context, frame []byte, at time.Time
 	if len(signals) == 0 {
 		return nil, nil
 	}
+	return p.ObserveSignals(ctx, signals, at)
+}
+
+// ObserveSignals merges pre-parsed protocol signals (used both by raw Ethernet
+// frames and by OS-level ARP/mDNS/SSDP listeners on Windows/Android) into
+// per-MAC state and invokes the persistence handler.
+func (p *Processor) ObserveSignals(ctx context.Context, signals []Signal, at time.Time) ([]model.DiscoveryObservation, error) {
+	if len(signals) == 0 {
+		return nil, nil
+	}
 	if at.IsZero() {
 		at = p.now()
 	}
@@ -70,7 +80,7 @@ func (p *Processor) ProcessFrame(ctx context.Context, frame []byte, at time.Time
 		if sig.Hostname != "" {
 			// Prefer the most recent non-empty hostname, but don't replace a
 			// descriptive DHCP hostname with a generic mDNS label.
-			if o.Hostname == "" || sig.Kind != SignalMDNS || isGenericMDNSHost(sig.Hostname) == false {
+			if o.Hostname == "" || sig.Kind != SignalMDNS || !isGenericMDNSHost(sig.Hostname) {
 				o.Hostname = sig.Hostname
 			}
 		}

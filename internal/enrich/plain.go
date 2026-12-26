@@ -165,8 +165,12 @@ func PlainDeviceSummary(dev model.Device, s model.DeviceSummary, top []model.Des
 		case d.ASNOrg != "" && !strings.HasPrefix(d.ASNOrg, "Unresolved"):
 			where = fmt.Sprintf(" (%s)", d.ASNOrg)
 		}
-		parts = append(parts, fmt.Sprintf("Its biggest destination was %s:%d%s (%s total).",
-			d.DstIP, d.DstPort, where, HumanBytes(d.Bytes)))
+		hostLabel := fmt.Sprintf("%s:%d", d.DstIP, d.DstPort)
+		if d.Domain != "" {
+			hostLabel = fmt.Sprintf("%s (%s:%d)", d.Domain, d.DstIP, d.DstPort)
+		}
+		parts = append(parts, fmt.Sprintf("Its biggest destination was %s%s (%s total).",
+			hostLabel, where, HumanBytes(d.Bytes)))
 	}
 	return strings.Join(parts, " ")
 }

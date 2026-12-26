@@ -4,7 +4,7 @@ NPM ?= npm
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: env-check vmlinux generate build-web build test clean fmt vet
+.PHONY: env-check vmlinux generate build-web build build-windows android-test test clean fmt vet
 
 env-check:
 	@bash scripts/env-check.sh
@@ -26,6 +26,13 @@ build-web:
 build: generate build-web
 	@mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/homesnitch ./cmd/homesnitch
+
+build-windows: build-web
+	@mkdir -p bin
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/homesnitch.exe ./cmd/homesnitch
+
+android-test:
+	cd android && ./gradlew test assembleDebug
 
 test:
 	$(GO) test -race ./...

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite" // registers driver name "sqlite"
 )
 
@@ -75,9 +76,10 @@ func openDSN(dsn string) (*Store, error) {
 	return s, nil
 }
 
-// OpenMemory opens an isolated in-memory store (tests only).
+// OpenMemory opens an isolated in-memory store (tests only). Every call gets
+// its own database name so concurrently open stores never share tables.
 func OpenMemory() (*Store, error) {
-	return openDSN("file:homesnitch-test?mode=memory&cache=shared&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
+	return openDSN("file:homesnitch-test-" + uuid.NewString() + "?mode=memory&cache=shared&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
 }
 
 func (s *Store) migrate() error {
@@ -100,7 +102,35 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration %s: %w", e.Name(), err)
 		}
 	}
+	if err := s.ensureColumn("traffic_stats", "domain_hint", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, column, def string) error {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, def))
+	return err
 }
 
 // Close closes the database.
@@ -142,6 +172,24 @@ func (s *Store) SetConfig(ctx context.Context, key, value string) error {
 func (s *Store) DeleteConfig(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM app_config WHERE key=?`, key)
 	return err
+}
+
+// ListConfigsByPrefix returns all config entries matching a key prefix.
+func (s *Store) ListConfigsByPrefix(ctx context.Context, prefix string) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM app_config WHERE key LIKE ? ORDER BY updated_at DESC`, prefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
 }
 
 // GetBoolConfig reads a boolean app_config value.

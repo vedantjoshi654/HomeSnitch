@@ -202,6 +202,8 @@ func parseMDNS(payload []byte, srcMAC, ipSrc string) []Signal {
 	}
 	services := map[string]struct{}{}
 	hosts := map[string]struct{}{}
+	txtHint := ""
+	hasFriendly := false
 	addName := func(name string) {
 		if svc, ok := serviceName(name); ok {
 			services[svc] = struct{}{}
@@ -221,9 +223,31 @@ func parseMDNS(payload []byte, srcMAC, ipSrc string) []Signal {
 			addName(v.Ptr)
 		case *dns.SRV:
 			addName(v.Target)
+		case *dns.TXT:
+			for _, kv := range v.Txt {
+				k, val, ok := strings.Cut(kv, "=")
+				if !ok {
+					continue
+				}
+				val = sanitizeText(val)
+				if val == "" {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "fn", "ty":
+					if !hasFriendly || len(val) > len(txtHint) {
+						txtHint = val
+						hasFriendly = true
+					}
+				case "md", "model":
+					if txtHint == "" {
+						txtHint = val
+					}
+				}
+			}
 		}
 	}
-	if len(services) == 0 && len(hosts) == 0 {
+	if len(services) == 0 && len(hosts) == 0 && txtHint == "" {
 		return nil
 	}
 	svcList := make([]string, 0, len(services))
@@ -243,7 +267,10 @@ func parseMDNS(payload []byte, srcMAC, ipSrc string) []Signal {
 			host = h
 		}
 	}
-	return []Signal{{Kind: SignalMDNS, MAC: srcMAC, IP: ipSrc, Hostname: host, MDNSServices: svcList}}
+	if host == "" && txtHint != "" && isSafeLabel(strings.ReplaceAll(txtHint, " ", "-")) {
+		host = strings.ReplaceAll(txtHint, " ", "-")
+	}
+	return []Signal{{Kind: SignalMDNS, MAC: srcMAC, IP: ipSrc, Hostname: host, MDNSServices: svcList, SSDPServer: txtHint}}
 }
 
 // serviceName extracts "_airplay._tcp" from names such as

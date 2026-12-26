@@ -40,8 +40,10 @@ type firewallFlowStats struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	firewallMapConfigMap  = "config_map"
+	firewallMapDohIpMap   = "doh_ip_map"
 	firewallMapEvents     = "events"
 	firewallMapPolicyMap  = "policy_map"
+	firewallMapStatsMap   = "stats_map"
 	firewallMapTrafficMap = "traffic_map"
 	firewallProgTcEgress  = "tc_egress"
 	firewallProgTcIngress = "tc_ingress"
@@ -98,8 +100,10 @@ type firewallProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type firewallMapSpecs struct {
 	ConfigMap  *ebpf.MapSpec `ebpf:"config_map"`
+	DohIpMap   *ebpf.MapSpec `ebpf:"doh_ip_map"`
 	Events     *ebpf.MapSpec `ebpf:"events"`
 	PolicyMap  *ebpf.MapSpec `ebpf:"policy_map"`
+	StatsMap   *ebpf.MapSpec `ebpf:"stats_map"`
 	TrafficMap *ebpf.MapSpec `ebpf:"traffic_map"`
 }
 
@@ -130,16 +134,20 @@ func (o *firewallObjects) Close() error {
 // It can be passed to loadFirewallObjects or ebpf.CollectionSpec.LoadAndAssign.
 type firewallMaps struct {
 	ConfigMap  *ebpf.Map `ebpf:"config_map"`
+	DohIpMap   *ebpf.Map `ebpf:"doh_ip_map"`
 	Events     *ebpf.Map `ebpf:"events"`
 	PolicyMap  *ebpf.Map `ebpf:"policy_map"`
+	StatsMap   *ebpf.Map `ebpf:"stats_map"`
 	TrafficMap *ebpf.Map `ebpf:"traffic_map"`
 }
 
 func (m *firewallMaps) Close() error {
 	return _FirewallClose(
 		m.ConfigMap,
+		m.DohIpMap,
 		m.Events,
 		m.PolicyMap,
+		m.StatsMap,
 		m.TrafficMap,
 	)
 }

@@ -21,6 +21,10 @@ import (
 // disabled (--no-list-fetch).
 var ErrFetchDisabled = errors.New("blocklist downloads are disabled")
 
+// ErrRefreshInProgress is returned when a second refresh is requested while
+// one is already downloading lists.
+var ErrRefreshInProgress = errors.New("a blocklist refresh is already in progress")
+
 // SourceStatus describes the state of one blocklist source.
 type SourceStatus struct {
 	Name        string `json:"name"`
@@ -42,6 +46,7 @@ type ListStatus struct {
 	LastRefresh  int64          `json:"last_refresh"`
 	LastAttempt  int64          `json:"last_attempt"`
 	LoadedAt     int64          `json:"loaded_at"`
+	Refreshing   bool           `json:"refreshing"`
 	Errors       []string       `json:"errors,omitempty"`
 }
 
@@ -174,6 +179,10 @@ func (m *ListManager) Refresh(ctx context.Context) error {
 		return ErrFetchDisabled
 	}
 	m.mu.Lock()
+	if m.refreshing {
+		m.mu.Unlock()
+		return ErrRefreshInProgress
+	}
 	m.refreshing = true
 	m.refreshStart = time.Now()
 	m.lastAttempt = time.Now().Unix()
@@ -333,6 +342,7 @@ func (m *ListManager) Status() ListStatus {
 		LastRefresh:  m.lastRefresh,
 		LastAttempt:  m.lastAttempt,
 		LoadedAt:     rs.LoadedAt().Unix(),
+		Refreshing:   m.refreshing,
 		Errors:       append([]string(nil), m.lastErrors...),
 	}
 	names := make([]string, 0, len(m.sourceStats))

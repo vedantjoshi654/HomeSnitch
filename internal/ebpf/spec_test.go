@@ -32,6 +32,14 @@ func TestEmbeddedSpecIsWellFormed(t *testing.T) {
 	if !ok || cfg.Type != ebpf.Array || cfg.MaxEntries != 4 || cfg.KeySize != 4 || cfg.ValueSize != 4 {
 		t.Fatalf("config_map = %+v", cfg)
 	}
+	statsMap, ok := spec.Maps["stats_map"]
+	if !ok || statsMap.Type != ebpf.PerCPUArray || statsMap.MaxEntries != 8 || statsMap.KeySize != 4 || statsMap.ValueSize != 8 {
+		t.Fatalf("stats_map = %+v", statsMap)
+	}
+	dohMap, ok := spec.Maps["doh_ip_map"]
+	if !ok || dohMap.Type != ebpf.Hash || dohMap.MaxEntries != 256 || dohMap.KeySize != 4 || dohMap.ValueSize != 1 {
+		t.Fatalf("doh_ip_map = %+v", dohMap)
+	}
 	events, ok := spec.Maps["events"]
 	if !ok || events.Type != ebpf.RingBuf || events.MaxEntries != 256*1024 || events.KeySize != 0 {
 		t.Fatalf("events map = %+v", events)

@@ -61,6 +61,26 @@ struct {
     __uint(max_entries, 256 * 1024);
 } events SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, STAT_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} stats_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, __u32);
+    __type(value, __u8);
+} doh_ip_map SEC(".maps");
+
+static __always_inline void bump_stat(__u32 idx, __u64 delta) {
+    __u64 *val = bpf_map_lookup_elem(&stats_map, &idx);
+    if (val)
+        *val += delta;
+}
+
 static __always_inline int is_private_ipv4(__u32 ip_be) {
     __u32 ip = bpf_ntohl(ip_be);
     if ((ip & 0xFF000000U) == 0x0A000000U) return 1; /* 10.0.0.0/8 */
@@ -84,8 +104,10 @@ static __always_inline void emit_event(__u8 event_type, __u32 src_ip, __u32 dst_
                                        __u16 dst_port, __u8 proto) {
     struct ring_event *ev;
     ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
-    if (!ev)
+    if (!ev) {
+        bump_stat(STAT_RINGBUF_DROPS, 1);
         return;
+    }
     ev->ts_ns = bpf_ktime_get_ns();
     ev->src_ip = src_ip;
     ev->dst_ip = dst_ip;
@@ -178,6 +200,8 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir) {
 
     __u64 now = bpf_ktime_get_ns();
     __u32 pkt_len = skb->len;
+    bump_stat(STAT_PACKETS_TOTAL, 1);
+    bump_stat(STAT_BYTES_TOTAL, pkt_len);
     struct flow_stats *st = bpf_map_lookup_elem(&traffic_map, &key);
     if (st) {
         __sync_fetch_and_add(&st->packets, 1);
@@ -208,31 +232,43 @@ static __always_inline int process_packet(struct __sk_buff *skb, __u8 dir) {
     int is_dhcp = (proto == IPPROTO_UDP) &&
                   (sport == 67 || sport == 68 || dport == 67 || dport == 68);
 
-    struct device_policy *pol = bpf_map_lookup_elem(&policy_map, &src_ip);
-    if (!pol)
-        return TC_ACT_OK;
-    __u32 flags = pol->flags;
+    struct device_policy *pol_src = bpf_map_lookup_elem(&policy_map, &src_ip);
+    struct device_policy *pol_dst = bpf_map_lookup_elem(&policy_map, &dst_ip);
+    __u32 src_flags = pol_src ? pol_src->flags : 0U;
+    __u32 dst_flags = pol_dst ? pol_dst->flags : 0U;
 
-    if ((flags & FLAG_DROP_ALL) && !is_dhcp)
+    if (((src_flags | dst_flags) & FLAG_DROP_ALL) && !is_dhcp) {
+        bump_stat(STAT_DROPPED_QUARANTINE, 1);
         return TC_ACT_SHOT;
+    }
 
-    if (flags & FLAG_DROP_WAN) {
-        if (!is_private_ipv4(dst_ip)) {
-            emit_event(EVT_BLOCKED_WAN, src_ip, dst_ip, dport, proto);
-            return TC_ACT_SHOT;
+    if ((src_flags & FLAG_DROP_WAN) && !is_private_ipv4(dst_ip)) {
+        bump_stat(STAT_DROPPED_WAN, 1);
+        emit_event(EVT_BLOCKED_WAN, src_ip, dst_ip, dport, proto);
+        return TC_ACT_SHOT;
+    }
+    if ((dst_flags & FLAG_DROP_WAN) && !is_private_ipv4(src_ip)) {
+        bump_stat(STAT_DROPPED_WAN, 1);
+        emit_event(EVT_BLOCKED_WAN, dst_ip, src_ip, sport, proto);
+        return TC_ACT_SHOT;
+    }
+
+    if (src_flags & FLAG_FLAG_EXT_DNS) {
+        if (dport == 53 || dport == 853) {
+            bump_stat(STAT_EXT_DNS_EVENTS, 1);
+            emit_event(EVT_EXTERNAL_DNS, src_ip, dst_ip, dport, proto);
+        } else if (dport == 443 && bpf_map_lookup_elem(&doh_ip_map, &dst_ip)) {
+            bump_stat(STAT_EXT_DNS_EVENTS, 1);
+            emit_event(EVT_EXTERNAL_DNS, src_ip, dst_ip, dport, proto);
         }
     }
 
-    if ((flags & FLAG_FLAG_EXT_DNS) && (dport == 53 || dport == 853)) {
-        /* Any plain DNS (53) or DNS-over-TLS (853) packet that reaches this
-         * branch is addressed to a non-host resolver (host traffic already
-         * returned above). */
-        emit_event(EVT_EXTERNAL_DNS, src_ip, dst_ip, dport, proto);
-    }
-
-    if ((flags & FLAG_LOG_LATERAL) && tcp_syn_only && proto == IPPROTO_TCP) {
-        if (src_ip != dst_ip && is_private_ipv4(dst_ip) && !is_non_unicast_ipv4(dst_ip) &&
-            !is_non_unicast_ipv4(src_ip)) {
+    if (src_flags & FLAG_LOG_LATERAL) {
+        int is_probe = (proto == IPPROTO_TCP && tcp_syn_only) ||
+                       (proto == IPPROTO_UDP && !is_dhcp && dport != 5353 && dport != 1900 && dport != 53);
+        if (is_probe && src_ip != dst_ip && is_private_ipv4(dst_ip) &&
+            !is_non_unicast_ipv4(dst_ip) && !is_non_unicast_ipv4(src_ip)) {
+            bump_stat(STAT_LATERAL_EVENTS, 1);
             emit_event(EVT_LATERAL_PROBE, src_ip, dst_ip, dport, proto);
         }
     }

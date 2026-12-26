@@ -151,16 +151,44 @@ type DeviceSummary struct {
 
 // TrafficRecord is one aggregated flow delta for a 5-minute bucket.
 type TrafficRecord struct {
-	BucketTS int64
-	DeviceID string
-	DstIP    string
-	DstPort  int
-	Proto    string
-	Country  string
-	ASNOrg   string
-	BytesOut int64
-	BytesIn  int64
-	Packets  int64
+	BucketTS   int64
+	DeviceID   string
+	DstIP      string
+	DstPort    int
+	Proto      string
+	Country    string
+	ASNOrg     string
+	DomainHint string
+	BytesOut   int64
+	BytesIn    int64
+	Packets    int64
+}
+
+// TrafficTick is the 5-second live LAN throughput snapshot pushed over WebSocket.
+type TrafficTick struct {
+	TS              int64 `json:"ts"`
+	BytesOutPerSec  int64 `json:"bytes_out_per_sec"`
+	BytesInPerSec   int64 `json:"bytes_in_per_sec"`
+	PacketsPerSec   int64 `json:"packets_per_sec"`
+	BytesOutDelta   int64 `json:"bytes_out_delta"`
+	BytesInDelta    int64 `json:"bytes_in_delta"`
+	ActiveFlows     int   `json:"active_flows"`
+	BlockedDNSDelta int64 `json:"blocked_dns_delta"`
+	TotalDNSDelta   int64 `json:"total_dns_delta"`
+	DroppedPackets  int64 `json:"dropped_packets,omitempty"`
+}
+
+// AndroidSyncReport stores compact summary metadata pushed by the Android
+// companion's local VpnService DNS shield (never raw packet captures).
+type AndroidSyncReport struct {
+	DeviceName   string        `json:"device_name"`
+	Platform     string        `json:"platform,omitempty"`
+	ShieldActive bool          `json:"shield_active"`
+	TotalQueries int64         `json:"total_queries"`
+	BlockedCount int64         `json:"blocked_count"`
+	RulesCount   int           `json:"rules_count"`
+	TopBlocked   []DomainCount `json:"top_blocked,omitempty"`
+	SyncedAt     int64         `json:"synced_at"`
 }
 
 // TrafficPoint is one point in a time series.
@@ -178,6 +206,7 @@ type Destination struct {
 	Proto    string `json:"proto"`
 	Country  string `json:"country_code"`
 	ASNOrg   string `json:"asn_org"`
+	Domain   string `json:"domain,omitempty"`
 	BytesOut int64  `json:"bytes_out"`
 	BytesIn  int64  `json:"bytes_in"`
 	Bytes    int64  `json:"bytes"`
@@ -258,7 +287,20 @@ const (
 	AlertBeaconing    = "beaconing"
 	AlertMergeSuggest = "merge_suggestion"
 	AlertNightTalker  = "night_talker"
+	AlertDNSAnomaly   = "dns_anomaly"
 )
+
+// APIToken is a long-lived bearer credential for API clients such as the
+// Android companion. The plaintext Token is only populated when it is first
+// created; storage keeps a SHA-256 hash.
+type APIToken struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Token      string `json:"token,omitempty"`
+	CreatedAt  int64  `json:"created_at"`
+	LastUsedAt int64  `json:"last_used_at"`
+	RevokedAt  int64  `json:"revoked_at"`
+}
 
 // ConfigBundle is a signed configuration export.
 type ConfigBundle struct {
@@ -294,6 +336,7 @@ type Overview struct {
 	EBPFActive         bool           `json:"ebpf_active"`
 	EBPFAttached       bool           `json:"ebpf_attached"`
 	EBPFError          string         `json:"ebpf_error,omitempty"`
+	DatapathMode       string         `json:"datapath_mode,omitempty"`
 	Interface          string         `json:"interface"`
 	HostIP             string         `json:"host_ip"`
 	DNSAddr            string         `json:"dns_addr"`
@@ -368,6 +411,7 @@ type DeviceDetail struct {
 	RecentDNS       []DNSLog         `json:"recent_dns"`
 	Overrides       []DomainOverride `json:"overrides"`
 	BypassDomains   []BypassDomain   `json:"bypass_domains"`
+	MACs            []string         `json:"macs"`
 	BlockedToday    int64            `json:"blocked_today"`
 	TotalToday      int64            `json:"total_today"`
 	TopExternal     *Destination     `json:"top_external,omitempty"`

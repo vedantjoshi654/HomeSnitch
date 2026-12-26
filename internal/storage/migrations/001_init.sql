@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS traffic_stats (
     proto             TEXT NOT NULL,
     country_code      TEXT DEFAULT '',
     asn_org           TEXT DEFAULT '',
+    domain_hint       TEXT DEFAULT '',
     bytes_out         INTEGER NOT NULL DEFAULT 0,
     bytes_in          INTEGER NOT NULL DEFAULT 0,
     packets           INTEGER NOT NULL DEFAULT 0,

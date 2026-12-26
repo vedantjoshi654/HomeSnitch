@@ -9,16 +9,21 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/homesnitch/homesnitch/internal/anomaly"
+	"github.com/homesnitch/homesnitch/internal/api"
 	"github.com/homesnitch/homesnitch/internal/config"
 	"github.com/homesnitch/homesnitch/internal/discovery"
 	"github.com/homesnitch/homesnitch/internal/dns"
 	"github.com/homesnitch/homesnitch/internal/ebpf"
 	"github.com/homesnitch/homesnitch/internal/enrich"
+	"github.com/homesnitch/homesnitch/internal/intercept"
 	"github.com/homesnitch/homesnitch/internal/model"
+	"github.com/homesnitch/homesnitch/internal/notify"
 	"github.com/homesnitch/homesnitch/internal/policy"
 	"github.com/homesnitch/homesnitch/internal/storage"
 )
@@ -41,7 +46,11 @@ type Daemon struct {
 	dp       ebpf.Datapath
 	enricher *enrich.Enricher
 	policy   *policy.Engine
+	anomaly  *anomaly.Detector
+	arpCtrl  *intercept.Controller
 	dnsSrv   *dns.Server
+	notifier *notify.Telegram
+	apiSrv   *api.Server
 
 	iface  string
 	hostIP net.IP
@@ -52,7 +61,17 @@ type Daemon struct {
 	dnsAddr string
 	dnsErr  error
 
+	httpMu   sync.RWMutex
+	httpAddr string
+	httpErr  error
+	httpSrv  *http.Server
+
 	appliedPolicies map[string]uint32
+
+	tickMu          sync.Mutex
+	lastTickTime    time.Time
+	lastTotalDNS    int64
+	lastBlockedDNS  int64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -89,8 +108,110 @@ func New(ctx context.Context, opts Options) (*Daemon, error) {
 	d.dp = d.setupDatapath()
 	d.enricher = enrich.Open(cfg.DataDir)
 	d.policy = policy.NewEngine(store, time.Now)
+	d.anomaly = anomaly.NewDetector(store, d.policy, d.emitAlert, d.onConfigChanged)
+	d.arpCtrl = intercept.NewController(intercept.Config{
+		Enabled:   cfg.EnableARPIntercept,
+		Interface: d.iface,
+		HostIP:    d.hostIP,
+		Logger:    d.log.Printf,
+	})
 	d.setupDNS()
+	d.notifier = notify.NewTelegram(cfg.TelegramToken, cfg.TelegramChatID)
+	if note := d.notifier.Note(); note != "" {
+		d.log.Printf("telegram: %s", note)
+	}
+	d.apiSrv = api.New(api.Deps{
+		Store:              store,
+		Policy:             d.policy,
+		DNS:                d.dnsSrv,
+		Notifier:           d.notifier,
+		Version:            opts.Version,
+		Logger:             d.log,
+		Info:               d.Info,
+		OnConfigChanged:    d.onConfigChanged,
+		EnableARPIntercept: cfg.EnableARPIntercept,
+		Now:                time.Now,
+	})
 	return d, nil
+}
+
+// onConfigChanged refreshes DNS caches and pushes effective policy flags to
+// the datapath after an API or import mutation.
+func (d *Daemon) onConfigChanged(_ context.Context) {
+	if d.dnsSrv != nil {
+		d.dnsSrv.InvalidateAll()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	d.syncPolicies(ctx)
+}
+
+// HTTPAddr returns the bound HTTP listen address, or the configured address
+// before/without a successful bind.
+func (d *Daemon) HTTPAddr() string {
+	d.httpMu.RLock()
+	addr := d.httpAddr
+	d.httpMu.RUnlock()
+	if addr != "" {
+		return addr
+	}
+	return d.cfg.HTTPAddr
+}
+
+func (d *Daemon) setHTTPState(addr string, err error) {
+	d.httpMu.Lock()
+	if err != nil {
+		d.httpErr = err
+	} else {
+		d.httpAddr, d.httpErr = addr, nil
+	}
+	d.httpMu.Unlock()
+}
+
+// startHTTP binds the API listener and serves it in the background.
+func (d *Daemon) startHTTP() error {
+	ln, err := net.Listen("tcp", d.cfg.HTTPAddr)
+	if err != nil {
+		d.setHTTPState("", err)
+		return err
+	}
+	srv := &http.Server{
+		Handler:           d.apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	d.httpMu.Lock()
+	d.httpSrv = srv
+	d.httpAddr = ln.Addr().String()
+	d.httpErr = nil
+	d.httpMu.Unlock()
+	d.log.Printf("HTTP API and dashboard listening on http://%s", ln.Addr().String())
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			d.httpMu.Lock()
+			d.httpErr = err
+			d.httpMu.Unlock()
+			d.log.Printf("http server error: %v", err)
+		}
+	}()
+	return nil
+}
+
+// stopHTTP gracefully drains HTTP requests. It is idempotent.
+func (d *Daemon) stopHTTP() {
+	d.httpMu.Lock()
+	srv := d.httpSrv
+	d.httpMu.Unlock()
+	if srv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
+		d.log.Printf("http shutdown: %v", err)
+	}
 }
 
 // setupDNS constructs the DNS sinkhole server. Binding happens in Run so New
@@ -111,6 +232,30 @@ func (d *Daemon) setupDNS() {
 		Logger:          d.log,
 		EffectiveFlags:  func(dev model.Device) uint32 { return d.effectiveFlags(dev, time.Now()) },
 		OnDoHQuery:      d.handleDoHQuery,
+		OnDNSAnomaly: func(dev model.Device, domain, reason string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if reason == "" {
+				if d.anomaly != nil {
+					d.anomaly.InspectDNSDomain(ctx, dev, domain, time.Now())
+				}
+				return
+			}
+			d.emitAlert(ctx, model.Alert{
+				DeviceID:  dev.ID,
+				AlertType: model.AlertDNSAnomaly,
+				Severity:  "warning",
+				Title:     "Suspicious DNS resolution blocked",
+				PlainMessage: fmt.Sprintf("%s tried to reach %s (%s), which resolved to a blocked tracker.",
+					dev.Name(), domain, reason),
+				Metadata: map[string]any{"domain": domain, "reason": reason},
+			})
+		},
+		OnResolved: func(ip, domain string, ttl time.Duration) {
+			if d.enricher != nil {
+				d.enricher.RecordResolvedIP(ip, domain, ttl)
+			}
+		},
 	}, d.store)
 	if err != nil {
 		d.dnsErr = err
@@ -238,6 +383,19 @@ func portOf(addr string, def uint16) uint16 {
 	return uint16(n)
 }
 
+// datapathMode reports the active packet inspection backend ("ebpf", "wfp+npcap", "iphelper", or "dns-only").
+func (d *Daemon) datapathMode() string {
+	if d.dp != nil {
+		if m, ok := d.dp.(interface{ Mode() string }); ok && m.Mode() != "" {
+			return m.Mode()
+		}
+		if d.dp.Attached() {
+			return "ebpf"
+		}
+	}
+	return "dns-only"
+}
+
 // Store exposes the daemon's storage (used by API handlers and tests).
 func (d *Daemon) Store() *storage.Store { return d.store }
 
@@ -253,10 +411,13 @@ func (d *Daemon) Info() map[string]any {
 		"lan_subnet":            "",
 		"ebpf_active":           d.dp.Attached(),
 		"ebpf_attached":         d.dp.Attached(),
+		"datapath_mode":         d.datapathMode(),
 		"arp_intercept_enabled": d.cfg.EnableARPIntercept,
 		"uptime_seconds":        int64(time.Since(d.start).Seconds()),
 		"dns_addr":              d.DNSAddr(),
 		"dns_listening":         d.DNSListening(),
+		"http_addr":             d.HTTPAddr(),
+		"telegram_configured":   d.notifier != nil && d.notifier.Enabled(),
 	}
 	if err := d.DNSError(); err != nil {
 		info["dns_error"] = err.Error()
@@ -293,6 +454,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.log.Printf("policy: load schedules: %v", err)
 	}
 
+	if d.notifier != nil && d.notifier.Enabled() {
+		d.notifier.Start(runCtx)
+		defer d.notifier.Stop()
+	}
+
 	// Start the DNS sinkhole. A bind failure is not fatal: discovery, policy
 	// sync, and the API still run and the dashboard surfaces dns_error.
 	if d.dnsSrv != nil {
@@ -306,6 +472,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	defer d.stopDNS()
+
+	if d.apiSrv != nil {
+		if err := d.startHTTP(); err != nil {
+			d.log.Printf("HTTP API unavailable on %s: %v (DNS and policy still active)", d.cfg.HTTPAddr, err)
+		}
+	}
+	defer d.stopHTTP()
 
 	sniffer := discovery.NewSniffer(d.cfg.Iface, d.newDiscoveryHandler(), d.log.Printf)
 	runErr := make(chan error, 1)
@@ -371,25 +544,34 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Initial policy sync and rollup, then periodic ticks.
 	d.syncPolicies(runCtx)
 	d.runRollup(runCtx)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		flush := time.NewTicker(5 * time.Second)
 		policy := time.NewTicker(10 * time.Second)
+		anomalyTick := time.NewTicker(60 * time.Second)
 		rollup := time.NewTicker(10 * time.Minute)
 		defer flush.Stop()
 		defer policy.Stop()
+		defer anomalyTick.Stop()
 		defer rollup.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-flush.C:
-				if err := d.flushTraffic(runCtx, time.Now()); err != nil && runCtx.Err() == nil {
-					if !errors.Is(err, ebpf.ErrUnsupported) {
-						d.log.Printf("traffic flush: %v", err)
-					}
+				err := d.flushTraffic(runCtx, time.Now())
+				if err != nil && runCtx.Err() == nil && !errors.Is(err, ebpf.ErrUnsupported) {
+					d.log.Printf("traffic flush: %v", err)
 				}
 			case <-policy.C:
 				d.syncPolicies(runCtx)
+			case <-anomalyTick.C:
+				if d.anomaly != nil {
+					if err := d.anomaly.EvaluatePeriodic(runCtx, time.Now()); err != nil && runCtx.Err() == nil {
+						d.log.Printf("anomaly evaluate: %v", err)
+					}
+				}
 			case <-rollup.C:
 				d.runRollup(runCtx)
 			}
@@ -419,7 +601,19 @@ func (d *Daemon) Close() error {
 	var firstErr error
 	d.closeOnce.Do(func() {
 		close(d.closed)
+		if d.arpCtrl != nil {
+			if err := d.arpCtrl.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if d.apiSrv != nil {
+			d.apiSrv.Close()
+		}
+		d.stopHTTP()
 		d.stopDNS()
+		if d.notifier != nil {
+			d.notifier.Stop()
+		}
 		if d.dp != nil {
 			if err := d.dp.Close(); err != nil {
 				firstErr = err
@@ -499,6 +693,11 @@ func (d *Daemon) syncPolicies(ctx context.Context) {
 		}
 		delete(d.appliedPolicies, ip)
 	}
+	if d.arpCtrl != nil {
+		if err := d.arpCtrl.SyncDevices(ctx, devices); err != nil && ctx.Err() == nil {
+			d.log.Printf("arp intercept sync: %v", err)
+		}
+	}
 }
 
 // effectiveFlags is manual flags plus any active schedule restrictions.
@@ -510,76 +709,126 @@ func (d *Daemon) effectiveFlags(dev model.Device, now time.Time) uint32 {
 }
 
 // flushTraffic drains kernel counters, attributes flows to devices, enriches
-// destinations, and persists 5-minute aggregates.
+// destinations, persists 5-minute aggregates, and broadcasts a live 5-second
+// traffic_tick event over WebSocket.
 func (d *Daemon) flushTraffic(ctx context.Context, now time.Time) error {
 	deltas, err := d.dp.DrainTraffic(now)
-	if err != nil {
+	if err != nil && !errors.Is(err, ebpf.ErrUnsupported) {
 		return err
 	}
-	if len(deltas) == 0 {
-		return nil
-	}
-	devices, err := d.store.ListDevices(ctx)
-	if err != nil {
-		return err
-	}
-	byIP := make(map[string]model.Device, len(devices))
-	for _, dev := range devices {
-		if dev.CurrentIP != "" {
-			byIP[dev.CurrentIP] = dev
+	var totalOut, totalIn, totalPkts int64
+	activeFlows := len(deltas)
+	if len(deltas) > 0 {
+		devices, devErr := d.store.ListDevices(ctx)
+		if devErr != nil {
+			return devErr
 		}
-	}
-	bucket := storage.FloorBucket(now.Unix())
-	records := make([]model.TrafficRecord, 0, len(deltas))
-	for _, dl := range deltas {
-		dev, ok := byIP[dl.DeviceIP]
-		if !ok {
-			// Flow from/to an IP that is not (or no longer) a discovered LAN
-			// device. It is not attributed to anyone.
-			continue
-		}
-		if dl.RemoteIP == "" || dl.RemoteIP == dl.DeviceIP {
-			continue
-		}
-		rec := model.TrafficRecord{
-			BucketTS: bucket,
-			DeviceID: dev.ID,
-			DstIP:    dl.RemoteIP,
-			DstPort:  int(dl.DstPort),
-			Proto:    dl.Proto,
-			Packets:  dl.Packets,
-		}
-		if dl.Dir == 1 {
-			rec.BytesOut = dl.Bytes
-		} else {
-			rec.BytesIn = dl.Bytes
-		}
-		d.enrichTraffic(&rec)
-		records = append(records, rec)
-		// Direct DNS-over-TLS (853) or plain DNS (53) flows to the internet
-		// mean the device is not using HomeSnitch's resolver.
-		if rec.DstPort == 853 || rec.DstPort == 53 {
-			channel := "plain-dns"
-			label := "plain DNS"
-			if rec.DstPort == 853 {
-				channel = "dot"
-				label = "DNS-over-TLS"
+		byIP := make(map[string]model.Device, len(devices))
+		for _, dev := range devices {
+			if dev.CurrentIP != "" {
+				byIP[dev.CurrentIP] = dev
 			}
-			d.emitExternalDNSAlert(ctx, dev,
-				fmt.Sprintf("sent %s traffic directly to %s:%d instead of asking HomeSnitch", label, rec.DstIP, rec.DstPort),
-				map[string]any{"dst_ip": rec.DstIP, "dst_port": rec.DstPort, "proto": rec.Proto, "channel": channel})
+		}
+		bucket := storage.FloorBucket(now.Unix())
+		records := make([]model.TrafficRecord, 0, len(deltas))
+		for _, dl := range deltas {
+			dev, ok := byIP[dl.DeviceIP]
+			if !ok {
+				continue
+			}
+			if dl.RemoteIP == "" || dl.RemoteIP == dl.DeviceIP {
+				continue
+			}
+			rec := model.TrafficRecord{
+				BucketTS: bucket,
+				DeviceID: dev.ID,
+				DstIP:    dl.RemoteIP,
+				DstPort:  int(dl.DstPort),
+				Proto:    dl.Proto,
+				Packets:  dl.Packets,
+			}
+			if dl.Dir == 1 {
+				rec.BytesOut = dl.Bytes
+				totalOut += dl.Bytes
+			} else {
+				rec.BytesIn = dl.Bytes
+				totalIn += dl.Bytes
+			}
+			totalPkts += dl.Packets
+			d.enrichTraffic(&rec)
+			records = append(records, rec)
+			if d.anomaly != nil && rec.BytesOut > 0 {
+				d.anomaly.RecordFlowSample(ctx, dev, rec.DstIP, rec.DstPort, now)
+			}
+			// Direct DNS-over-TLS (853) or plain DNS (53) flows to the internet
+			// mean the device is not using HomeSnitch's resolver.
+			if rec.DstPort == 853 || rec.DstPort == 53 {
+				channel := "plain-dns"
+				label := "plain DNS"
+				if rec.DstPort == 853 {
+					channel = "dot"
+					label = "DNS-over-TLS"
+				}
+				d.emitExternalDNSAlert(ctx, dev,
+					fmt.Sprintf("sent %s traffic directly to %s:%d instead of asking HomeSnitch", label, rec.DstIP, rec.DstPort),
+					map[string]any{"dst_ip": rec.DstIP, "dst_port": rec.DstPort, "proto": rec.Proto, "channel": channel})
+			}
+		}
+		if len(records) > 0 {
+			if err := d.store.UpsertTrafficBatch(ctx, records); err != nil {
+				return err
+			}
 		}
 	}
-	if len(records) == 0 {
-		return nil
-	}
-	return d.store.UpsertTrafficBatch(ctx, records)
+	d.publishTrafficTick(now, totalOut, totalIn, totalPkts, activeFlows)
+	return err
 }
 
-// enrichTraffic adds GeoIP/ASN context from the optional .mmdb databases.
-// Private addresses resolve to ("LAN", "Local network"); public addresses
-// missing from the databases stay empty so storage records its explicit
-// "Unresolved (Add GeoLite2 .mmdb)" marker.
+func (d *Daemon) publishTrafficTick(now time.Time, outBytes, inBytes, pkts int64, activeFlows int) {
+	if d.apiSrv == nil {
+		return
+	}
+	var totalDNS, blockedDNS int64
+	if d.dnsSrv != nil {
+		st := d.dnsSrv.Stats()
+		totalDNS = st.TotalQueries
+		blockedDNS = st.Blocked
+	}
+	d.tickMu.Lock()
+	dt := 5.0
+	if !d.lastTickTime.IsZero() {
+		if sec := now.Sub(d.lastTickTime).Seconds(); sec >= 0.5 && sec <= 60 {
+			dt = sec
+		}
+	}
+	d.lastTickTime = now
+	dTotal := totalDNS - d.lastTotalDNS
+	if dTotal < 0 {
+		dTotal = 0
+	}
+	dBlocked := blockedDNS - d.lastBlockedDNS
+	if dBlocked < 0 {
+		dBlocked = 0
+	}
+	d.lastTotalDNS = totalDNS
+	d.lastBlockedDNS = blockedDNS
+	d.tickMu.Unlock()
+
+	d.apiSrv.PublishTrafficTick(model.TrafficTick{
+		TS:              now.Unix(),
+		BytesOutPerSec:  int64(float64(outBytes) / dt),
+		BytesInPerSec:   int64(float64(inBytes) / dt),
+		PacketsPerSec:   int64(float64(pkts) / dt),
+		BytesOutDelta:   outBytes,
+		BytesInDelta:    inBytes,
+		ActiveFlows:     activeFlows,
+		BlockedDNSDelta: dBlocked,
+		TotalDNSDelta:   dTotal,
+	})
+}
+
+// enrichTraffic adds GeoIP/ASN context from the optional .mmdb databases plus
+// any recently resolved domain name for the destination IP.
 func (d *Daemon) enrichTraffic(rec *model.TrafficRecord) {
 	if d.enricher == nil {
 		if ip := net.ParseIP(rec.DstIP); ip != nil && ip.IsPrivate() {
@@ -594,6 +843,9 @@ func (d *Daemon) enrichTraffic(rec *model.TrafficRecord) {
 	}
 	if org != "" {
 		rec.ASNOrg = org
+	}
+	if rec.DomainHint == "" && country != "LAN" {
+		rec.DomainHint = d.enricher.LookupDomain(rec.DstIP)
 	}
 }
 
@@ -616,6 +868,9 @@ func (d *Daemon) handleKernelEvent(ctx context.Context, ev ebpf.Event) {
 	case ebpf.EventBlockedWAN:
 		d.log.Printf("kernel event: blocked WAN packet from %s to %s:%d", device.Name(), ev.DstIP, ev.DstPort)
 	case ebpf.EventLateralProbe:
+		if d.anomaly != nil {
+			d.anomaly.RecordLateralProbe(ctx, device, ev.DstIP, ev.DstPort, ev.TS)
+		}
 		d.log.Printf("kernel event: lateral probe from %s to %s:%d", device.Name(), ev.DstIP, ev.DstPort)
 	}
 }
@@ -677,9 +932,16 @@ func (d *Daemon) emitAlert(ctx context.Context, a model.Alert) {
 	d.alertHooks(a)
 }
 
-// alertHooks is replaced/extended when the API hub and notifier are wired in.
+// alertHooks logs, broadcasts, and notifies configured channels for a newly
+// persisted alert.
 func (d *Daemon) alertHooks(a model.Alert) {
 	d.log.Printf("ALERT [%s] %s: %s", a.Severity, a.Title, a.PlainMessage)
+	if d.apiSrv != nil {
+		d.apiSrv.PublishAlert(a)
+	}
+	if d.notifier != nil && d.notifier.Enabled() {
+		d.notifier.EnqueueAlert(a)
+	}
 }
 
 // newDiscoveryHandler upserts observations and emits new-device and

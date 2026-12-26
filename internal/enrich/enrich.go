@@ -43,8 +43,9 @@ type Enricher struct {
 	asnPath  string
 	warnings []string
 
-	mu    sync.Mutex
-	cache map[string]geoResult
+	mu        sync.Mutex
+	cache     map[string]geoResult
+	ipDomains *IPDomainCache
 }
 
 var (
@@ -55,7 +56,7 @@ var (
 // Open loads databases from <dataDir>/geoip. Missing or corrupt files never
 // fail startup; they are recorded in Status().Warnings.
 func Open(dataDir string) *Enricher {
-	e := &Enricher{cache: map[string]geoResult{}}
+	e := &Enricher{cache: map[string]geoResult{}, ipDomains: NewIPDomainCache(16384)}
 	dir := filepath.Join(dataDir, "geoip")
 	if r, path := openFirst(dir, cityCandidates); r != nil {
 		e.city = r
@@ -90,7 +91,7 @@ func openFirst(dir string, names []string) (*maxminddb.Reader, string) {
 // OpenPaths loads specific database files. Empty paths skip that database.
 // It is primarily used by tests and custom deployments.
 func OpenPaths(cityPath, asnPath string) (*Enricher, error) {
-	e := &Enricher{cache: map[string]geoResult{}}
+	e := &Enricher{cache: map[string]geoResult{}, ipDomains: NewIPDomainCache(16384)}
 	if cityPath != "" {
 		r, err := maxminddb.Open(cityPath)
 		if err != nil {
@@ -223,4 +224,20 @@ func (e *Enricher) LookupAt(ip net.IP, _ time.Time) (string, string) {
 		return "", ""
 	}
 	return e.Lookup(ip.String())
+}
+
+// RecordResolvedIP maps an observed external DNS answer IP back to its domain.
+func (e *Enricher) RecordResolvedIP(ipStr, domain string, ttl time.Duration) {
+	if e == nil || e.ipDomains == nil {
+		return
+	}
+	e.ipDomains.Record(ipStr, domain, ttl, time.Now())
+}
+
+// LookupDomain returns the most recently resolved domain for an external IP.
+func (e *Enricher) LookupDomain(ipStr string) string {
+	if e == nil || e.ipDomains == nil {
+		return ""
+	}
+	return e.ipDomains.Lookup(ipStr, time.Now())
 }

@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"sort"
 	"strings"
 	"time"
 )
@@ -68,6 +69,7 @@ var builtinTelemetry = []string{
 	"scorecardresearch.com",
 	"quantserve.com",
 	"adnxs.com",
+	"doubleclick.net",
 }
 
 // BuiltinTelemetryRules returns a copy of the built-in telemetry domains.
@@ -77,29 +79,64 @@ func BuiltinTelemetryRules() []string {
 	return out
 }
 
-type ruleNode struct {
-	children map[string]*ruleNode
-	category string
+// flatNode and flatEdge store the compiled suffix trie in pointer-free CSR
+// arrays backed by a single deduplicated label arena string. This keeps
+// 280k+ domains well under 20 MB RAM and avoids GC pointer scans on lookups.
+type flatNode struct {
+	edgeStart uint32
+	edgeCount uint32
+	catID     uint8
 }
 
-// RuleSet is an immutable suffix trie loaded once and published atomically.
+type flatEdge struct {
+	labelOff uint32
+	labelLen uint16
+	child    uint32
+}
+
+// RuleSet is an immutable compact suffix trie published atomically.
 // A rule for "example.com" matches example.com and all of its subdomains; the
 // most specific matching rule wins.
 type RuleSet struct {
-	root       *ruleNode
+	nodes      []flatNode
+	edges      []flatEdge
+	arena      string
+	catNames   []string
 	count      int
 	categories map[string]int
 	loadedAt   time.Time
 }
 
+type buildNode struct {
+	children map[string]*buildNode
+	catID    uint8
+}
+
 type ruleBuilder struct {
-	root       *ruleNode
+	root       *buildNode
 	count      int
 	categories map[string]int
+	catIndex   map[string]uint8
+	catNames   []string
 }
 
 func newRuleBuilder() *ruleBuilder {
-	return &ruleBuilder{root: &ruleNode{children: map[string]*ruleNode{}}, categories: map[string]int{}}
+	return &ruleBuilder{
+		root:       &buildNode{children: map[string]*buildNode{}},
+		categories: map[string]int{},
+		catIndex:   map[string]uint8{},
+		catNames:   []string{""},
+	}
+}
+
+func (b *ruleBuilder) internCat(cat string) uint8 {
+	if id, ok := b.catIndex[cat]; ok {
+		return id
+	}
+	id := uint8(len(b.catNames))
+	b.catIndex[cat] = id
+	b.catNames = append(b.catNames, cat)
+	return id
 }
 
 func (b *ruleBuilder) add(domain, category string) bool {
@@ -107,26 +144,36 @@ func (b *ruleBuilder) add(domain, category string) bool {
 	if !validDomain(d) || category == "" {
 		return false
 	}
-	labels := strings.Split(d, ".")
 	node := b.root
-	for i := len(labels) - 1; i >= 0; i-- {
-		label := labels[i]
+	end := len(d)
+	for end > 0 {
+		dot := strings.LastIndexByte(d[:end], '.')
+		label := d[dot+1 : end]
 		child := node.children[label]
 		if child == nil {
-			child = &ruleNode{children: map[string]*ruleNode{}}
+			child = &buildNode{children: map[string]*buildNode{}}
 			node.children[label] = child
 		}
 		node = child
+		if dot < 0 {
+			break
+		}
+		end = dot
 	}
-	if node.category != "" {
+	if node.catID != 0 {
 		// Keep the first category assigned (built-in telemetry and earlier
 		// sources win over later duplicates).
 		return false
 	}
-	node.category = category
+	node.catID = b.internCat(category)
 	b.count++
 	b.categories[category]++
 	return true
+}
+
+type labelSpan struct {
+	off uint32
+	len uint16
 }
 
 func (b *ruleBuilder) build() *RuleSet {
@@ -134,7 +181,70 @@ func (b *ruleBuilder) build() *RuleSet {
 	for k, v := range b.categories {
 		cats[k] = v
 	}
-	return &RuleSet{root: b.root, count: b.count, categories: cats, loadedAt: time.Now()}
+
+	var (
+		nodes []flatNode
+		edges []flatEdge
+		arena strings.Builder
+		intern = map[string]labelSpan{}
+	)
+	internLabel := func(s string) labelSpan {
+		if sp, ok := intern[s]; ok {
+			return sp
+		}
+		off := uint32(arena.Len())
+		arena.WriteString(s)
+		sp := labelSpan{off: off, len: uint16(len(s))}
+		intern[s] = sp
+		return sp
+	}
+
+	// Flatten BFS so all edges for a node are contiguous in `edges` and
+	// child indices are allocated in breadth-first order for cache locality.
+	type queueItem struct {
+		src *buildNode
+		idx uint32
+	}
+	nodes = append(nodes, flatNode{catID: b.root.catID})
+	queue := []queueItem{{src: b.root, idx: 0}}
+	for head := 0; head < len(queue); head++ {
+		item := queue[head]
+		n := item.src
+		if len(n.children) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(n.children))
+		for k := range n.children {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		start := uint32(len(edges))
+		nodes[item.idx].edgeStart = start
+		nodes[item.idx].edgeCount = uint32(len(keys))
+		for _, k := range keys {
+			childNode := n.children[k]
+			childIdx := uint32(len(nodes))
+			nodes = append(nodes, flatNode{catID: childNode.catID})
+			sp := internLabel(k)
+			edges = append(edges, flatEdge{
+				labelOff: sp.off,
+				labelLen: sp.len,
+				child:    childIdx,
+			})
+			queue = append(queue, queueItem{src: childNode, idx: childIdx})
+		}
+	}
+
+	return &RuleSet{
+		nodes:      nodes,
+		edges:      edges,
+		arena:      arena.String(),
+		catNames:   append([]string(nil), b.catNames...),
+		count:      b.count,
+		categories: cats,
+		loadedAt:   time.Now(),
+	}
 }
 
 // NormalizeDomain lowercases a query name and strips trailing dots and common
@@ -156,6 +266,28 @@ func NormalizeDomain(s string) string {
 	}
 	s = strings.TrimRight(s, ".")
 	return s
+}
+
+func isCanonicalLowerDomain(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	hasDot := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		if c == '.' {
+			if i == 0 || i == len(s)-1 || s[i-1] == '.' {
+				return false
+			}
+			hasDot = true
+			continue
+		}
+		return false
+	}
+	return hasDot
 }
 
 // validDomain accepts lower-case DNS names with at least two labels. It is
@@ -280,33 +412,76 @@ func parseRules(data []byte, format, category string, b *ruleBuilder) (added int
 	return added
 }
 
+func (rs *RuleSet) edgeLabel(e flatEdge) string {
+	return rs.arena[e.labelOff : e.labelOff+uint32(e.labelLen)]
+}
+
+func (rs *RuleSet) findChild(nodeIdx uint32, label string) (uint32, bool) {
+	n := rs.nodes[nodeIdx]
+	if n.edgeCount == 0 {
+		return 0, false
+	}
+	slice := rs.edges[n.edgeStart : n.edgeStart+n.edgeCount]
+	if len(slice) <= 8 {
+		for _, e := range slice {
+			if rs.edgeLabel(e) == label {
+				return e.child, true
+			}
+		}
+		return 0, false
+	}
+	lo, hi := 0, len(slice)-1
+	for lo <= hi {
+		mid := int(uint(lo+hi) >> 1)
+		lbl := rs.edgeLabel(slice[mid])
+		if lbl == label {
+			return slice[mid].child, true
+		}
+		if lbl < label {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return 0, false
+}
+
 // Match returns the category of the most specific matching rule for the
-// domain (including parent-domain rules).
+// domain (including parent-domain rules). Hot-path lookups allocate 0 bytes.
 func (rs *RuleSet) Match(domain string) (string, bool) {
-	if rs == nil || rs.root == nil {
+	if rs == nil || len(rs.nodes) == 0 {
 		return "", false
 	}
-	d := NormalizeDomain(domain)
-	if d == "" || !strings.Contains(d, ".") {
-		return "", false
+	d := domain
+	if !isCanonicalLowerDomain(d) {
+		d = NormalizeDomain(d)
+		if d == "" || !strings.Contains(d, ".") {
+			return "", false
+		}
 	}
-	labels := strings.Split(d, ".")
-	node := rs.root
-	matched := ""
-	for i := len(labels) - 1; i >= 0; i-- {
-		child := node.children[labels[i]]
-		if child == nil {
+	cur := uint32(0)
+	var matched uint8
+	end := len(d)
+	for end > 0 {
+		dot := strings.LastIndexByte(d[:end], '.')
+		label := d[dot+1 : end]
+		child, ok := rs.findChild(cur, label)
+		if !ok {
 			break
 		}
-		node = child
-		if node.category != "" {
-			matched = node.category
+		cur = child
+		if cid := rs.nodes[cur].catID; cid != 0 {
+			matched = cid
 		}
+		if dot < 0 {
+			break
+		}
+		end = dot
 	}
-	if matched == "" {
+	if matched == 0 || int(matched) >= len(rs.catNames) {
 		return "", false
 	}
-	return matched, true
+	return rs.catNames[matched], true
 }
 
 // Count returns the number of rules in the set.
@@ -326,6 +501,62 @@ func (rs *RuleSet) Categories() map[string]int {
 	for k, v := range rs.categories {
 		out[k] = v
 	}
+	return out
+}
+
+// RuleMatch is one domain returned by RuleSet.Search.
+type RuleMatch struct {
+	Domain   string `json:"domain"`
+	Category string `json:"category"`
+}
+
+// Search returns up to limit rules whose domain contains query (case
+// insensitive). It walks the flat trie in sorted order for the admin UI.
+func (rs *RuleSet) Search(query string, limit int) []RuleMatch {
+	if rs == nil || len(rs.nodes) == 0 {
+		return []RuleMatch{}
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if len(q) < 2 {
+		return []RuleMatch{}
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	out := []RuleMatch{}
+	var walk func(nodeIdx uint32, rev []string)
+	walk = func(nodeIdx uint32, rev []string) {
+		if len(out) >= limit {
+			return
+		}
+		n := rs.nodes[nodeIdx]
+		if n.catID != 0 {
+			labels := make([]string, len(rev))
+			for i := range rev {
+				labels[i] = rev[len(rev)-1-i]
+			}
+			d := strings.Join(labels, ".")
+			if strings.Contains(d, q) {
+				out = append(out, RuleMatch{Domain: d, Category: rs.catNames[n.catID]})
+				if len(out) >= limit {
+					return
+				}
+			}
+		}
+		if n.edgeCount == 0 {
+			return
+		}
+		for _, e := range rs.edges[n.edgeStart : n.edgeStart+n.edgeCount] {
+			walk(e.child, append(rev, rs.edgeLabel(e)))
+			if len(out) >= limit {
+				return
+			}
+		}
+	}
+	walk(0, []string{})
 	return out
 }
 

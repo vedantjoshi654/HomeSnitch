@@ -20,14 +20,15 @@ func (s *Store) UpsertTrafficBatch(ctx context.Context, records []model.TrafficR
 	}
 	defer tx.Rollback() //nolint:errcheck
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO traffic_stats
-		(bucket_ts, device_id, dst_ip, dst_port, proto, country_code, asn_org, bytes_out, bytes_in, packets)
-		VALUES(?,?,?,?,?,?,?,?,?,?)
+		(bucket_ts, device_id, dst_ip, dst_port, proto, country_code, asn_org, domain_hint, bytes_out, bytes_in, packets)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(bucket_ts, device_id, dst_ip, dst_port, proto) DO UPDATE SET
 			bytes_out=bytes_out+excluded.bytes_out,
 			bytes_in=bytes_in+excluded.bytes_in,
 			packets=packets+excluded.packets,
 			country_code=CASE WHEN country_code='' THEN excluded.country_code ELSE country_code END,
-			asn_org=CASE WHEN asn_org='' THEN excluded.asn_org ELSE asn_org END`)
+			asn_org=CASE WHEN asn_org='' OR asn_org='Unresolved (Add GeoLite2 .mmdb)' THEN excluded.asn_org ELSE asn_org END,
+			domain_hint=CASE WHEN domain_hint='' THEN excluded.domain_hint ELSE domain_hint END`)
 	if err != nil {
 		return err
 	}
@@ -36,14 +37,11 @@ func (s *Store) UpsertTrafficBatch(ctx context.Context, records []model.TrafficR
 		if r.BucketTS <= 0 {
 			r.BucketTS = FloorBucket(time.Now().Unix())
 		}
-		if r.Country == "" {
-			r.Country = ""
-		}
 		if r.ASNOrg == "" {
 			r.ASNOrg = "Unresolved (Add GeoLite2 .mmdb)"
 		}
 		if _, err := stmt.ExecContext(ctx, r.BucketTS, r.DeviceID, r.DstIP, r.DstPort, r.Proto,
-			r.Country, r.ASNOrg, r.BytesOut, r.BytesIn, r.Packets); err != nil {
+			r.Country, r.ASNOrg, r.DomainHint, r.BytesOut, r.BytesIn, r.Packets); err != nil {
 			return fmt.Errorf("upsert traffic %s:%d: %w", r.DstIP, r.DstPort, err)
 		}
 	}
@@ -90,7 +88,7 @@ func (s *Store) TopDestinations(ctx context.Context, deviceID string, since int6
 		limit = 10
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT dst_ip, dst_port, proto,
-		COALESCE(MAX(country_code),''), COALESCE(MAX(asn_org),''),
+		COALESCE(MAX(country_code),''), COALESCE(MAX(asn_org),''), COALESCE(MAX(NULLIF(domain_hint,'')),''),
 		COALESCE(SUM(bytes_out),0), COALESCE(SUM(bytes_in),0), COALESCE(SUM(packets),0)
 		FROM traffic_stats WHERE device_id=? AND bucket_ts>=?
 		GROUP BY dst_ip, dst_port, proto
@@ -102,7 +100,7 @@ func (s *Store) TopDestinations(ctx context.Context, deviceID string, since int6
 	out := []model.Destination{}
 	for rows.Next() {
 		var d model.Destination
-		if err := rows.Scan(&d.DstIP, &d.DstPort, &d.Proto, &d.Country, &d.ASNOrg, &d.BytesOut, &d.BytesIn, &d.Packets); err != nil {
+		if err := rows.Scan(&d.DstIP, &d.DstPort, &d.Proto, &d.Country, &d.ASNOrg, &d.Domain, &d.BytesOut, &d.BytesIn, &d.Packets); err != nil {
 			return nil, err
 		}
 		d.Bytes = d.BytesOut + d.BytesIn
@@ -209,7 +207,7 @@ func (s *Store) HourlyTotals(ctx context.Context, deviceID string, since int64) 
 // TrafficBucketsSince returns raw flow rows, used by anomaly baseline checks.
 func (s *Store) TrafficBucketsSince(ctx context.Context, since int64) ([]model.TrafficRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT bucket_ts, device_id, dst_ip, dst_port, proto,
-		COALESCE(country_code,''), COALESCE(asn_org,''), bytes_out, bytes_in, packets
+		COALESCE(country_code,''), COALESCE(asn_org,''), COALESCE(domain_hint,''), bytes_out, bytes_in, packets
 		FROM traffic_stats WHERE bucket_ts>=? ORDER BY bucket_ts`, since)
 	if err != nil {
 		return nil, err
@@ -218,7 +216,7 @@ func (s *Store) TrafficBucketsSince(ctx context.Context, since int64) ([]model.T
 	out := []model.TrafficRecord{}
 	for rows.Next() {
 		var r model.TrafficRecord
-		if err := rows.Scan(&r.BucketTS, &r.DeviceID, &r.DstIP, &r.DstPort, &r.Proto, &r.Country, &r.ASNOrg, &r.BytesOut, &r.BytesIn, &r.Packets); err != nil {
+		if err := rows.Scan(&r.BucketTS, &r.DeviceID, &r.DstIP, &r.DstPort, &r.Proto, &r.Country, &r.ASNOrg, &r.DomainHint, &r.BytesOut, &r.BytesIn, &r.Packets); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -231,4 +229,41 @@ func (s *Store) LatestTrafficBucket(ctx context.Context) (int64, error) {
 	var ts sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `SELECT MAX(bucket_ts) FROM traffic_stats`).Scan(&ts)
 	return ts.Int64, err
+}
+
+// DeviceCountryPackets returns total packets per non-LAN country_code for a
+// device inside [since, until).
+func (s *Store) DeviceCountryPackets(ctx context.Context, deviceID string, since, until int64) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT country_code, COALESCE(SUM(packets),0)
+		FROM traffic_stats
+		WHERE device_id=? AND bucket_ts>=? AND bucket_ts<? AND country_code<>'' AND country_code<>'LAN'
+		GROUP BY country_code`, deviceID, since, until)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var cc string
+		var pkts int64
+		if err := rows.Scan(&cc, &pkts); err != nil {
+			return nil, err
+		}
+		out[cc] = pkts
+	}
+	return out, rows.Err()
+}
+
+// CurrentHourOutbound returns outbound bytes and top destination for a device
+// in the hour starting at hourStart.
+func (s *Store) CurrentHourOutbound(ctx context.Context, deviceID string, hourStart int64) (bytesOut int64, topCountry, topASN string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes_out),0) FROM traffic_stats WHERE device_id=? AND bucket_ts>=?`,
+		deviceID, hourStart).Scan(&bytesOut)
+	if err != nil {
+		return 0, "", "", err
+	}
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(country_code),''), COALESCE(MAX(asn_org),'')
+		FROM traffic_stats WHERE device_id=? AND bucket_ts>=?
+		GROUP BY dst_ip ORDER BY SUM(bytes_out) DESC LIMIT 1`, deviceID, hourStart).Scan(&topCountry, &topASN)
+	return bytesOut, topCountry, topASN, nil
 }

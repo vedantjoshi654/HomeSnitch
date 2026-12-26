@@ -23,6 +23,16 @@
 #define CFG_LAN_MASK        2
 #define CFG_HTTP_PORT       3 /* host byte order */
 
+/* stats_map per-CPU counter indices. */
+#define STAT_PACKETS_TOTAL      0
+#define STAT_BYTES_TOTAL        1
+#define STAT_DROPPED_QUARANTINE 2
+#define STAT_DROPPED_WAN        3
+#define STAT_LATERAL_EVENTS     4
+#define STAT_EXT_DNS_EVENTS     5
+#define STAT_RINGBUF_DROPS      6
+#define STAT_MAX                8
+
 struct flow_key {
     __u32 src_ip;   /* Network byte order */
     __u32 dst_ip;   /* Network byte order */

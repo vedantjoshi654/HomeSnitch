@@ -76,6 +76,9 @@ func NewManager(cfg Config) (_ *Manager, err error) {
 	if err := m.writeConfigMap(); err != nil {
 		return nil, fmt.Errorf("ebpf: init config_map: %w", err)
 	}
+	if err := m.writeDoHMap(); err != nil {
+		return nil, fmt.Errorf("ebpf: init doh_ip_map: %w", err)
+	}
 	reader, err := ringbuf.NewReader(objs.Events)
 	if err != nil {
 		return nil, fmt.Errorf("ebpf: open ring buffer: %w", err)
@@ -237,6 +240,64 @@ func (m *Manager) writeConfigMap() error {
 		}
 	}
 	return nil
+}
+
+var defaultDoHIPv4s = []string{
+	"1.1.1.1", "1.0.0.1",
+	"8.8.8.8", "8.8.4.4",
+	"9.9.9.9", "149.112.112.112",
+	"94.140.14.14", "94.140.15.15",
+	"208.67.222.222", "208.67.220.220",
+	"76.76.2.0", "76.76.10.0",
+	"185.228.168.9", "185.228.169.9",
+	"45.90.28.0", "45.90.30.0",
+}
+
+func (m *Manager) writeDoHMap() error {
+	if m.objs == nil || m.objs.DohIpMap == nil {
+		return nil
+	}
+	val := uint8(1)
+	for _, s := range defaultDoHIPv4s {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			continue
+		}
+		k, err := ipv4Key(ip)
+		if err != nil {
+			continue
+		}
+		if err := m.objs.DohIpMap.Update(k, val, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("doh_ip_map[%s]: %w", s, err)
+		}
+	}
+	return nil
+}
+
+// Mode reports the active datapath backend.
+func (m *Manager) Mode() string { return "ebpf" }
+
+// KernelStats reads aggregated per-CPU counters from stats_map.
+func (m *Manager) KernelStats() map[string]uint64 {
+	out := map[string]uint64{}
+	if m.objs == nil || m.objs.StatsMap == nil {
+		return out
+	}
+	names := []string{
+		"packets_total", "bytes_total", "dropped_quarantine",
+		"dropped_wan", "lateral_events", "ext_dns_events", "ringbuf_drops",
+	}
+	for i, name := range names {
+		var perCPU []uint64
+		if err := m.objs.StatsMap.Lookup(uint32(i), &perCPU); err == nil {
+			var sum uint64
+			for _, v := range perCPU {
+				sum += v
+			}
+			out[name] = sum
+		}
+	}
+	return out
 }
 
 // SetPolicy writes (or clears, when flags == 0) the policy for an IPv4 address.

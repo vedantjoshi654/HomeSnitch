@@ -128,6 +128,19 @@ func TestParseMDNSSynthetic(t *testing.T) {
 	if len(s.MDNSServices) != 1 || s.MDNSServices[0] != "_googlecast._tcp" {
 		t.Fatalf("services = %v", s.MDNSServices)
 	}
+
+	// TXT-only model/friendly-name extraction.
+	msg2 := new(dns.Msg)
+	msg2.Response = true
+	msg2.Answer = []dns.RR{
+		&dns.PTR{Hdr: dns.RR_Header{Name: "_googlecast._tcp.local.", Rrtype: dns.TypePTR, Class: dns.ClassINET, Ttl: 120}, Ptr: "Nest._googlecast._tcp.local."},
+		&dns.TXT{Hdr: dns.RR_Header{Name: "Nest._googlecast._tcp.local.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 120}, Txt: []string{"md=Chromecast Ultra", "fn=Kitchen Display"}},
+	}
+	p2, _ := msg2.Pack()
+	sigs2 := ParseFrame(udpFrame(mac, "192.168.1.81", "224.0.0.251", 5353, 5353, p2))
+	if len(sigs2) != 1 || sigs2[0].Hostname != "Kitchen-Display" || sigs2[0].SSDPServer != "Kitchen Display" {
+		t.Fatalf("mDNS TXT extraction = %+v", sigs2)
+	}
 }
 
 func TestParseSSDPSynthetic(t *testing.T) {

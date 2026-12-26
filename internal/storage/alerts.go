@@ -99,6 +99,16 @@ func (s *Store) MarkAlertRead(ctx context.Context, id int64) error {
 	return nil
 }
 
+// MarkAllAlertsRead marks every unread alert read and returns how many rows
+// changed.
+func (s *Store) MarkAllAlertsRead(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE alerts SET is_read=1 WHERE is_read=0`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // UnreadAlertCount returns the number of unread alerts.
 func (s *Store) UnreadAlertCount(ctx context.Context) (int64, error) {
 	var n int64

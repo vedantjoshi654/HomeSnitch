@@ -50,8 +50,8 @@ func Classify(obs model.DiscoveryObservation) Classification {
 	personalVendors := []string{"apple", "intel", "dell", "lenovo", "asustek", "asustek computer", "micro-star", "msi", "microsoft", "samsung electronics", "xiaomi", "oneplus", "oppo", "vivo", "google", "framework", "razer", "huawei", "motorola", "lg electronics", "sony mobile", "hon hai", "compal", "quanta", "pegatron", "wistron", "liteon", "hp inc", "hewlett packard"}
 	personalVC := []string{"android-dhcp", "msft", "windows", "dhcpcd", "udhcp", "apple", "darwin", "iphone", "ipad", "android", "linux", "ubuntu", "fedora", "systemd-networkd", "networkmanager"}
 	personalHost := []string{"iphone", "ipad", "ipod", "pixel", "galaxy", "sm-", "moto", "macbook", "imac", "mac-mini", "macmini", "desktop-", "laptop-", "thinkpad", "surface", "linux-desktop", "ubuntu", "fedora", "archlinux", "oneplus", "xperia", "redmi", "poco"}
-	if containsAny(vc, personalVC...) || containsAny(host, personalHost...) || containsAny(vendor, personalVendors...) {
-		return Classification{Class: model.ClassA, DeviceType: guessPersonalType(vendor, vc, host), Reason: "personal computing vendor, DHCP fingerprint, or hostname", Recommended: "none"}
+	if containsAny(vc, personalVC...) || containsAny(host, personalHost...) || containsAny(vendor, personalVendors...) || isPersonalDHCPFingerprint(obs.DHCPFingerprint) {
+		return Classification{Class: model.ClassA, DeviceType: guessPersonalType(vendor, vc, host, obs.DHCPFingerprint), Reason: "personal computing vendor, DHCP fingerprint, or hostname", Recommended: "none"}
 	}
 
 	return Classification{Class: model.ClassD, DeviceType: "Unknown", Reason: "no confident match; owner should assign a class", Recommended: "review"}
@@ -100,16 +100,32 @@ func guessMediaType(hay, svcs string) string {
 	}
 }
 
-func guessPersonalType(vendor, vc, host string) string {
+func isPersonalDHCPFingerprint(fp string) bool {
+	switch fp {
+	case "1,121,3,6,15,108,114,119,252",
+		"1,3,6,15,119,252",
+		"1,3,6,15,31,33,43,44,46,47,119,121,249,252",
+		"1,3,6,15,26,28,51,58,59,43",
+		"1,3,6,15,26,28,51,58,59",
+		"1,28,2,3,15,6,119,12,44,47,26,121,42":
+		return true
+	}
+	return false
+}
+
+func guessPersonalType(vendor, vc, host, fp string) string {
 	all := vendor + " " + vc + " " + host
 	switch {
-	case containsAny(host, "iphone", "pixel", "galaxy", "sm-", "moto", "oneplus", "xperia", "redmi", "poco") || (strings.Contains(all, "android") && !containsAny(all, "tv", "desktop", "laptop")):
+	case containsAny(host, "iphone", "pixel", "galaxy", "sm-", "moto", "oneplus", "xperia", "redmi", "poco") ||
+		(strings.Contains(all, "android") && !containsAny(all, "tv", "desktop", "laptop")) ||
+		fp == "1,3,6,15,26,28,51,58,59,43":
 		return "Phone"
 	case containsAny(host, "ipad"):
 		return "Tablet"
 	case containsAny(host, "macbook", "laptop", "thinkpad", "surface"):
 		return "Laptop"
-	case containsAny(all, "desktop", "windows", "msft", "imac", "mac-mini", "macmini", "linux"):
+	case containsAny(all, "desktop", "windows", "msft", "imac", "mac-mini", "macmini", "linux") ||
+		fp == "1,3,6,15,31,33,43,44,46,47,119,121,249,252":
 		return "Desktop"
 	case strings.Contains(vendor, "apple"):
 		return "Phone"

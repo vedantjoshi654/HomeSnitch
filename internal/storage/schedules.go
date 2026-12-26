@@ -83,6 +83,26 @@ func (s *Store) ListSchedules(ctx context.Context) ([]model.Schedule, error) {
 	return out, rows.Err()
 }
 
+// UpdateSchedule replaces a schedule by ID and returns the stored value.
+func (s *Store) UpdateSchedule(ctx context.Context, sc model.Schedule) (model.Schedule, error) {
+	if sc.ID == "" {
+		return sc, errors.New("schedule id is required")
+	}
+	if err := ValidateSchedule(sc); err != nil {
+		return sc, err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE schedules SET name=?, target_type=?, target_id=?, action=?,
+		start_hhmm=?, end_hhmm=?, days_mask=?, enabled=? WHERE id=?`,
+		sc.Name, sc.TargetType, sc.TargetID, sc.Action, sc.StartHHMM, sc.EndHHMM, sc.DaysMask, boolInt(sc.Enabled), sc.ID)
+	if err != nil {
+		return sc, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sc, ErrNotFound
+	}
+	return sc, nil
+}
+
 // DeleteSchedule removes a schedule by ID.
 func (s *Store) DeleteSchedule(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM schedules WHERE id=?`, id)

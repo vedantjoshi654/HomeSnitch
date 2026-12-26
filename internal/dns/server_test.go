@@ -5,6 +5,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -529,4 +531,161 @@ func TestUpstreamTCPFallbackOnTruncation(t *testing.T) {
 		t.Fatal("no TCP retry observed after truncated UDP answer")
 	}
 	_ = srv
+}
+
+func TestServerCNAMECloakCanaryAndDoHUpstream(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dev, _, err := store.UpsertDiscovered(ctx, model.DiscoveryObservation{
+		MAC: "aa:bb:cc:dd:ee:09", IP: "127.0.0.1", Hostname: "cloak-client", LastSeen: time.Now().Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake DoH upstream returning a CNAME cloak for metrics.example.com -> track.badtracker.example
+	dohSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var q mdns.Msg
+		if err := q.Unpack(raw); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp := new(mdns.Msg)
+		resp.SetReply(&q)
+		resp.RecursionAvailable = true
+		name := NormalizeDomain(q.Question[0].Name)
+		if name == "metrics.shop.example" {
+			resp.Answer = append(resp.Answer,
+				&mdns.CNAME{
+					Hdr:    mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeCNAME, Class: mdns.ClassINET, Ttl: 60},
+					Target: "trk.google-analytics.com.",
+				},
+				&mdns.A{
+					Hdr: mdns.RR_Header{Name: "trk.google-analytics.com.", Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("198.51.100.42").To4(),
+				},
+			)
+		} else if q.Question[0].Qtype == mdns.TypeA {
+			resp.Answer = append(resp.Answer, &mdns.A{
+				Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP("203.0.113.88").To4(),
+			})
+		}
+		wire, _ := resp.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wire)
+	}))
+	defer dohSrv.Close()
+
+	upstreams, err := config.Upstreams(dohSrv.URL)
+	if err != nil || len(upstreams) != 1 || !upstreams[0].HTTPS {
+		t.Fatalf("config.Upstreams DoH = %+v err=%v", upstreams, err)
+	}
+	anomalyCh := make(chan string, 4)
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		DataDir:      t.TempDir(),
+		Upstreams:    upstreams,
+		FetchEnabled: false,
+		Logger:       log.New(io.Discard, "", 0),
+		Sources:      []Source{},
+		OnDNSAnomaly: func(_ model.Device, domain, reason string) {
+			anomalyCh <- domain + ":" + reason
+		},
+	}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	// 1. Clean domain resolves over DoH upstream.
+	resp := query(t, srv.Addr(), "clean-doh.example", mdns.TypeA)
+	if got := answerA(t, resp); got != "203.0.113.88" {
+		t.Fatalf("DoH upstream answer = %q", got)
+	}
+
+	// 2. CNAME-cloaked tracker is caught and sinkholed.
+	resp = query(t, srv.Addr(), "metrics.shop.example", mdns.TypeA)
+	if got := answerA(t, resp); got != "0.0.0.0" {
+		t.Fatalf("CNAME-cloaked answer = %q, want 0.0.0.0", got)
+	}
+	l := waitForDNSLog(t, store, dev.ID, "metrics.shop.example", "blocked")
+	if l.Category != "cname-cloak" {
+		t.Fatalf("CNAME cloak category = %q, want cname-cloak", l.Category)
+	}
+	select {
+	case msg := <-anomalyCh:
+		if !strings.Contains(msg, "CNAME cloak") {
+			t.Fatalf("unexpected anomaly msg: %q", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnDNSAnomaly not called for CNAME cloak")
+	}
+
+	// 3. Browser DoH canary receives NXDOMAIN.
+	resp = query(t, srv.Addr(), "use-application-dns.net", mdns.TypeA)
+	if resp.Rcode != mdns.RcodeNameError {
+		t.Fatalf("canary rcode = %d, want NXDOMAIN", resp.Rcode)
+	}
+}
+
+func TestServerBlocksListedDomainsForUndiscoveredClientIP(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	up := startFakeUpstream(t)
+	srv, err := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		DataDir:      t.TempDir(),
+		Upstreams:    []config.Upstream{{Network: "udp", Address: up.addr}},
+		FetchEnabled: false,
+		Logger:       log.New(io.Discard, "", 0),
+		Sources:      []Source{},
+	}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	// Client 127.0.0.1 has NO device row yet, yet sinkhole + canary still protect it.
+	for _, dom := range []string{"app-measurement.com", "doubleclick.net", "metrics.google-analytics.com"} {
+		resp := query(t, srv.Addr(), dom, mdns.TypeA)
+		if got := answerA(t, resp); got != "0.0.0.0" {
+			t.Fatalf("undiscovered client query %q = %q, want 0.0.0.0", dom, got)
+		}
+		if n := up.count(dom); n != 0 {
+			t.Fatalf("blocked query %q leaked to upstream (%d)", dom, n)
+		}
+	}
+	canary := query(t, srv.Addr(), "use-application-dns.net", mdns.TypeA)
+	if canary.Rcode != mdns.RcodeNameError {
+		t.Fatalf("undiscovered client canary rcode = %d, want NXDOMAIN", canary.Rcode)
+	}
+	clean := query(t, srv.Addr(), "clean.example.org", mdns.TypeA)
+	if got := answerA(t, clean); got != "203.0.113.10" {
+		t.Fatalf("clean query for undiscovered client = %q, want 203.0.113.10", got)
+	}
+	st := srv.Stats()
+	if st.Blocked < 3 || st.Allowed < 1 || st.TotalQueries < 4 {
+		t.Fatalf("unexpected DNS stats: %+v", st)
+	}
 }

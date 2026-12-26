@@ -388,3 +388,52 @@ func TestImportedBundleRollbackOnBadRow(t *testing.T) {
 		t.Fatalf("partial schedule import was not rolled back: %+v", list)
 	}
 }
+
+func TestRollupAnd30DayRetentionPruner(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := int64(1_800_000_000)
+	d, _, _ := s.UpsertDiscovered(ctx, testObs("aa:bb:cc:00:00:30", "192.168.1.90", "cam", "fp"))
+
+	oldTS := now - 31*86400
+	recentCompletedHour := now - 7200
+
+	if err := s.UpsertTrafficBatch(ctx, []model.TrafficRecord{
+		{BucketTS: oldTS, DeviceID: d.ID, DstIP: "1.1.1.1", DstPort: 443, Proto: "TCP", BytesOut: 500, BytesIn: 1000, Packets: 5},
+		{BucketTS: recentCompletedHour, DeviceID: d.ID, DstIP: "8.8.8.8", DstPort: 443, Proto: "TCP", BytesOut: 200, BytesIn: 400, Packets: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertDNSLogs(ctx, []model.DNSLog{
+		{TS: oldTS, DeviceID: d.ID, Domain: "old.example", QType: "A", Category: "ads", Action: "blocked"},
+		{TS: now - 60, DeviceID: d.ID, Domain: "fresh.example", QType: "A", Category: "clean", Action: "allowed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readID, _ := s.InsertAlert(ctx, model.Alert{TS: oldTS, DeviceID: d.ID, AlertType: model.AlertNewDevice, Severity: "info", Title: "Old read", PlainMessage: "old"})
+	_ = s.MarkAlertRead(ctx, readID)
+	unreadID, _ := s.InsertAlert(ctx, model.Alert{TS: oldTS, DeviceID: d.ID, AlertType: model.AlertLateralScan, Severity: "critical", Title: "Old unread", PlainMessage: "keep me"})
+
+	res, err := s.RollupAndPrune(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.HourlyRows < 2 || res.TrafficPruned != 1 || res.DNSPruned != 1 || res.AlertsPruned != 1 {
+		t.Fatalf("unexpected rollup/prune result: %+v", res)
+	}
+	hourly, err := s.HourlyTotals(ctx, d.ID, oldTS-3600)
+	if err != nil || len(hourly) != 2 {
+		t.Fatalf("hourly totals after rollup = %+v err=%v", hourly, err)
+	}
+	logs, _ := s.RecentDNS(ctx, d.ID, 10)
+	if len(logs) != 1 || logs[0].Domain != "fresh.example" {
+		t.Fatalf("dns logs after prune = %+v", logs)
+	}
+	// Old unread alert must NOT be pruned.
+	if _, err := s.GetAlert(ctx, unreadID); err != nil {
+		t.Fatalf("unread old alert was pruned: %v", err)
+	}
+	if _, err := s.GetAlert(ctx, readID); err != ErrNotFound {
+		t.Fatalf("read old alert still present: err=%v", err)
+	}
+}

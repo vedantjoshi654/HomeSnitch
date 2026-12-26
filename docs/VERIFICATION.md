@@ -99,3 +99,101 @@ kernel, no WSL distribution, no systemd, no Android device/emulator.
   licensed `.mmdb` files on the build host; loopback sockets and MaxMind test databases
   were used instead).
 - Commit `a5c1842` (Phase 3 code commit; this documentation follow-up carries the hash), annotated tag `checkpoint-phase-3`.
+
+## Phases 4–7 — API, PWA, Windows Engine, Anomaly/Notify/ARP, Soak & Android
+
+Commands below were executed directly on the Windows 11 build host (Go 1.27.5,
+LLVM/clang 23.1.7, Node v22.14.0, JDK 21, Gradle 8.7, Android SDK API 34) after the
+final edits to `internal/`, `cmd/`, `web/`, and `android/`:
+
+- **Full Go Test Suite (`go test -count=1 ./...`):**
+  Passed with exit code `0` across all **13** packages with test files (`internal/model`
+  has no test files):
+  - `cmd/homesnitch` (`2.786s`): CLI `--cleanup-only` execution (`TestRunCleanupOnlyExplicitIface`)
+    and validation/unknown-flag error paths (`TestRunValidationErrors`).
+  - `internal/anomaly` (`0.122s`): 7-day rolling baseline (mean/stddev/MAD),
+    upload spike (`> max(mean+3*stddev, 25 MB)`), Class C new-country alert, 10-second
+    lateral scan aggregator + auto-quarantine, periodic beaconing CV (`< 0.08`) vs
+    random jitter, and Shannon-entropy DNS DGA/tunneling detection.
+  - `internal/api` (`19.590s`): embedded PWA asset serving (`TestEmbeddedPWAIsServed`),
+    auth gates (`428` uninitialized, `401` unauthenticated, `403` CSRF, rate limiting),
+    `/api/v1/*` compatibility aliases, QR pairing payload generation, and signed JSON
+    config bundle tamper rejection.
+  - `internal/config` (`0.235s`): JSON/YAML/`HOMESNITCH_*` env/CLI precedence
+    (`TestParsePrecedenceJSONYAMLAndEnv`), UDP/DoT/DoH upstream parsing (`TestUpstreamsParsing`),
+    subdir validation (`TestValidateAndEnsureDataDir`), and Windows `iphlpapi.dll` interface
+    detection (`TestWindowsInterfaceDetection`).
+  - `internal/daemon` (`11.394s`): closed-loop discovery → Class C → lateral scan
+    playbook auto-quarantine → REST restore & 15-min bypass (`TestDaemonClosedLoopDiscoveryLateralScanPlaybookAndRecovery`),
+    10,000-query DNS + SQLite traffic soak (`TestDaemon10kDNSAndTrafficSoakUnder80MB`:
+    `2.561s`, `256.142 µs` avg/query, `5.57 MB` live heap, `0` errors), repeated startup/shutdown
+    goroutine check (`TestDaemonNoGoroutineLeakOnRepeatedRestart`), and `/api/v1/tokens` +
+    `/api/v1/android/sync` + `/api/v1/ws` `traffic_tick` test (`TestDaemonAPIv1TokenWSAndAndroidSync`).
+  - `internal/discovery` (`0.232s`): ARP, DHCP (Options 12/55/60), mDNS (`PTR`/`SRV`/`TXT`
+    `fn=`/`ty=`/`md=`), SSDP parsers, OUI vendor lookup, Policy Class A/B/C/D rules,
+    and randomized-MAC merge scoring.
+  - `internal/dns` (`19.029s`): pointer-free CSR compact suffix trie (250k rules built
+    in `9.66 MB` heap delta / `2.28 MB` arena; 10k live UDP cached queries averaged
+    `596.803 µs`), O(1) LRU cache, RFC 8484 DoH upstream, CNAME-cloaking check, Firefox
+    `use-application-dns.net` canary, undiscovered-client default sinkhole protection
+    (`TestServerBlocksListedDomainsForUndiscoveredClientIP`), and 15-min bypass.
+  - `internal/ebpf` (`0.361s`): CO-RE ELF validation for regenerated `firewall.c`
+    (bidirectional `policy_map`, per-CPU `stats_map`, `doh_ip_map`) + Windows WFP
+    struct ABI (`TestWindowsWFPStructABI`), Npcap packet accounting (`TestWindowsPacketAccountingAndEvents`),
+    and lifecycle (`TestWindowsManagerOpenCloseLifecycle`).
+  - `internal/enrich` (`0.178s`): MaxMind test `.mmdb` GeoIP/ASN lookups, missing-DB
+    fallback, O(1) `IPDomainCache` LRU/TTL expiry (`TestIPDomainCacheLRUAndExpiration`),
+    and plain-English templates (`TestPlainDeviceSummaryIncludesDomainHint`).
+  - `internal/intercept` (`0.239s`): opt-in ARP pre-flight checks and guaranteed
+    5-packet gateway/target ARP restoration on stop (`TestARPPreFlightAnd5PacketRestore`).
+  - `internal/notify` (`1.339s`): bounded Telegram delivery queue with per-key 60s
+    rate limiting, `critical` alert bypass, and HTTP 429 retry-after backoff.
+  - `internal/policy` (`0.112s`): schedule window evaluation (midnight wrap & weekday
+    masks), effective flag bitmask computation, and canonical bundle signatures.
+  - `internal/storage` (`0.525s`): SQLite WAL initialization, schema migrations,
+    hourly traffic rollup, and 30-day retention pruner (`TestRollupAnd30DayRetentionPruner`).
+- **Live Windows Static Binary Smoke Test (`homesnitch.exe --iface loopback --http-addr 127.0.0.1:18480 --dns-addr 127.0.0.1:15353 --no-list-fetch`):**
+  Passed (`exit 0`): `/api/v1/health` (`ok=true`), `/api/v1/auth/status` (`setup_required=true`,
+  `authenticated=false`), `/api/v1/auth/setup` + CSRF `/api/v1/tokens` pairing payload
+  (`lan_url=http://192.168.29.192:18480`), live UDP DNS sinkhole queries to `app-measurement.com`
+  and `doubleclick.net` returned `0.0.0.0` (`runtime`/`/api/v1/settings` `dns_stats`:
+  `total_queries=2`, `blocked=2`), and created `homesnitch.db`.
+- **Static Analysis (`go vet`):**
+  Passed with exit code `0` for both host Windows (`go vet ./...`) and target Linux
+  (`GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...`).
+- **Static Cross-Builds (`CGO_ENABLED=0 -trimpath -ldflags="-s -w" ./cmd/homesnitch`):**
+  All 3 targets built with exit code `0`:
+  - `windows/amd64`: `20,541,952` bytes
+  - `linux/amd64`: `21,668,000` bytes
+  - `linux/arm64`: `20,578,464` bytes
+- **Frontend PWA (`cd web`):**
+  - Unit tests (`tests/format.test.ts` compiled via `tsc` + executed under Node v22.14.0):
+    `all assertions passed` (`exit 0`).
+  - Typecheck & production bundle (`npm run typecheck && npm run build`): Passed (`exit 0`,
+    `vite build` transformed 2,260 modules into `dist/index.html` `1.11 kB`,
+    `dist/assets/index-GmyNb_rN.css` `32.46 kB`, `dist/assets/index-umdqtI2J.js` `735.76 kB`).
+- **Native Android App (`cd android && .\gradlew.bat test assembleDebug --no-daemon`):**
+  `BUILD SUCCESSFUL in 2m 10s` (exit code `0`):
+  - `ApiClientFailoverAndSerializationTest`: `2/2` passed (`automaticFailoverAndFullApiRoundTrips`
+    over local loopback `ServerSocket` servers verifying LAN 503 → Tailscale 200 failover,
+    Bearer auth, JSON decoding, PATCH/POST policy/bypass/sync payloads; and
+    `concurrentBlocklistReadsDuringAtomicSwapAreSafe`).
+  - `DnsPacketParserTest`: `3/3` passed (`parseAndSynthesizeBlockedIPv4ResponseWithValidChecksums`,
+    `extractCnameTargetsAndRoundTripForwardedResponse`, `parseAndSynthesizeIPv6AndNxdomain`).
+  - `BlocklistAndFailoverTest`: `3/3` passed (`suffixTrieOverridesAndBypassWorkDeterministically`,
+    `parsesHostsAndAdblockLinesSafely`, `qrPayloadAndLanTailscaleCandidateOrdering`).
+  - Debug APK: `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+### Unverified Gates (Require Linux Kernel / Physical Hardware / gcc)
+
+- **`go test -race ./...`:** **UNVERIFIED** on this Windows host (no `gcc` / C compiler
+  on PATH for Go's race detector).
+- **Linux Kernel Datapath & Systemd Soak:** **UNVERIFIED** — live `clsact` TC attach,
+  `tc filter show` inspection, `TC_ACT_SHOT` packet drop verification on a Linux `veth`
+  pair, `SIGKILL` + `systemd` `--cleanup-only` restart, and live Linux `AF_PACKET` /
+  ARP redirection require a Linux kernel `>= 5.8` with BTF and root/`CAP_BPF`.
+- **Android Device / Emulator Execution:** **UNVERIFIED** — installing `app-debug.apk`
+  on physical Android hardware/emulator, scanning QR codes with device camera,
+  toggling LAN device policy live over Wi-Fi/Tailscale, and exercising TUN
+  `LocalDnsVpnService` + `AndroidLanScanner` against real Wi-Fi traffic require an
+  Android device or running emulator image.
